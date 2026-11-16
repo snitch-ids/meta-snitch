@@ -1,0 +1,41 @@
+#!/bin/sh
+# initramfs-framework module (Phase 0 spike): load the snitch spike BPF LSM
+# program and pin it in bpffs after the real rootfs is mounted (90-rootfs)
+# and before switch_root (99-finish moves /sys, and with it /sys/fs/bpf).
+
+snitch_enabled() {
+	return 0
+}
+
+snitch_run() {
+	if [ -z "$ROOTFS_DIR" ]; then
+		msg "snitch: no rootfs mounted, not loading"
+		return
+	fi
+
+	mkdir -p /sys/fs/bpf
+	if ! mountpoint -q /sys/fs/bpf; then
+		mount -t bpf bpf /sys/fs/bpf || { msg "snitch: mounting bpffs failed"; return; }
+	fi
+
+	target="$ROOTFS_DIR/etc/snitch-spike-protected"
+	if [ ! -f "$target" ]; then
+		msg "snitch: $target missing, not loading"
+		return
+	fi
+
+	# The cgroup/sysctl guard attaches to the cgroup2 root, which exists
+	# without a mount; the mount is only needed to get an fd for it.
+	# Unmounted again so systemd mounts /sys/fs/cgroup with its own options.
+	cg=/run/snitch-cgroup2
+	mkdir -p $cg
+	mount -t cgroup2 none $cg || { msg "snitch: mounting cgroup2 failed"; return; }
+
+	if /usr/bin/spike pin --enforce --cgroup $cg "$target"; then
+		msg "snitch: spike BPF programs pinned (LSM enforcing on /etc/snitch-spike-protected, kernel.ftrace_enabled locked)"
+	else
+		msg "snitch: loading spike BPF programs failed"
+	fi
+	umount $cg
+	rmdir $cg
+}

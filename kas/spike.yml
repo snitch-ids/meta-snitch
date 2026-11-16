@@ -1,0 +1,16 @@
+# Phase 0 spike overlay. Usage:
+#   SNITCH_SPIKE_SRC=$HOME/src/snitch/ebpf-spike \
+#     kas build kas/qemux86-64.yml:kas/spike.yml
+header:
+  version: 14
+
+env:
+  SNITCH_SPIKE_SRC: null
+
+local_conf_header:
+  spike: |
+    CORE_IMAGE_EXTRA_INSTALL += "snitch-spike"
+    # Bundle the spike initramfs into the kernel image: the BPF program is
+    # loaded before any code from the rootfs runs.
+    INITRAMFS_IMAGE = "snitch-spike-initramfs"
+    INITRAMFS_IMAGE_BUNDLE = "1"

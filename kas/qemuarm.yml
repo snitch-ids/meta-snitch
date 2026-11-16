@@ -1,0 +1,8 @@
+# armv7: no BPF trampolines, so BPF LSM is unavailable. snitch runs in
+# monitor-only mode (kprobes) here.
+header:
+  version: 14
+  includes:
+    - kas/base.yml
+
+machine: qemuarm
