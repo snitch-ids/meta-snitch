@@ -1,0 +1,11 @@
+[Unit]
+Description=snitch: hash the watched files (first boot)
+Documentation=https://github.com/snitch-ids/snitch
+ConditionPathExists=!@SNITCH_ROOT@/db
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/snitch --init
+# Hashing /usr can take minutes on slow storage.
+TimeoutStartSec=infinity

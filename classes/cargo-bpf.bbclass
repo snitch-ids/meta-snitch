@@ -12,8 +12,9 @@
 # Each entry is manifest (relative to S) : binary name : environment
 # variable that receives the object's path for the userspace build.
 # Big-endian targets would need bpfeb-unknown-none; none are supported yet.
+# An empty CARGO_BPF_PROGRAMS (e.g. set from PACKAGECONFIG) builds nothing.
 
-DEPENDS += "bpf-linker-native"
+DEPENDS += "${@'bpf-linker-native' if d.getVar('CARGO_BPF_PROGRAMS') else ''}"
 
 require recipes-devtools/rust/rust-library-crates.inc
 

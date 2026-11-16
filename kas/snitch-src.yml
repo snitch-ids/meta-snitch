@@ -1,0 +1,17 @@
+# Build snitch from a local checkout instead of the recipe's SRCREV.
+# Usage:
+#   SNITCH_SRC=$HOME/src/snitch/snitch \
+#     kas build kas/qemux86-64.yml:kas/snitch-src.yml
+# If the checkout's Cargo.lock files differ from the recipe's, regenerate
+# recipes-security/snitch/snitch-crates.inc (see snitch_git.bb).
+header:
+  version: 14
+
+env:
+  SNITCH_SRC: null
+
+local_conf_header:
+  snitch-src: |
+    INHERIT += "externalsrc"
+    EXTERNALSRC:pn-snitch = "${SNITCH_SRC}"
+    EXTERNALSRC_BUILD:pn-snitch = "${WORKDIR}/build"

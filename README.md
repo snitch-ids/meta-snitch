@@ -4,7 +4,9 @@ Yocto layer for [snitch](https://github.com/snitch-ids/snitch): file integrity
 monitoring with eBPF (BPF LSM), loaded from an initramfs bundled into the
 kernel image so it runs before any code from the root filesystem.
 
-Status: **Phase 0 (feasibility spike)**. See "Phase 0" below.
+Status: **Phase 2**: snitch is built and started as a service from the root
+filesystem (monitor mode). Loading it from the initramfs is Phase 3.
+Current state, decisions and gotchas: [AGENTS.md](AGENTS.md).
 
 Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
 
@@ -30,7 +32,37 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 | `classes/cargo-bpf.bbclass` | Builds Rust BPF programs (`bpfel-unknown-none`, `-Z build-std=core`) inside cargo recipes |
 | `recipes-devtools/rust/rust-library-crates.inc` | Crates the Rust standard library workspace needs for `-Z build-std`; tied to the Rust version |
 | `scripts/cargo-lock-to-crates-inc` | Generates `*-crates.inc` from one or more `Cargo.lock` files |
-| `recipes-core/images/snitch-image-dev.bb` | Dev image: ssh (dropbear), passwordless root, bpftool |
+| `recipes-security/snitch/` | snitch with `--watch-ebpf` (x86-64, aarch64) or `--watch-files` (other), first-boot hashing, systemd units |
+| `recipes-core/images/snitch-image-dev.bb` | Dev image: ssh (dropbear), passwordless root, bpftool, snitch |
+
+## snitch
+
+`snitch_git.bb` builds snitch with the `ebpf` feature on x86-64 and aarch64
+(BPF programs via `cargo-bpf.bbclass`) and installs:
+
+- `/etc/snitch/config.yaml`: watches `SNITCH_DIRECTORIES` (default `/etc /usr`),
+  database in `SNITCH_ROOT` (default `/var/lib/snitch`), no senders, empty
+  backend token (messages are only logged). Replace it with a bbappend or
+  provision it on the device.
+- `snitch-init.service`: `snitch --init` on first boot (skipped once the
+  database exists).
+- `snitch.service`: `snitch --watch-ebpf` (`--watch-files` without the `ebpf`
+  PACKAGECONFIG, e.g. on armv7).
+
+The first boot hashes the files as found on the device, so the baseline is
+only as trustworthy as the device at that moment.
+
+The recipe fetches the `ebpf-lsm` branch. To build a local checkout instead:
+
+```sh
+SNITCH_SRC=$HOME/src/snitch/snitch \
+  kas build kas/qemux86-64.yml:kas/snitch-src.yml
+```
+
+In-VM checks: `scripts/snitch-service-vm-test.sh` (the service) and
+`scripts/snitch-ebpf-vm-test.sh` (`--watch-ebpf` with a test config).
+
+## Rust updates
 
 When oe-core bumps Rust, regenerate the standard library crate list:
 

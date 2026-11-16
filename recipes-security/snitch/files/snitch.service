@@ -1,0 +1,13 @@
+[Unit]
+Description=snitch file integrity monitoring
+Documentation=https://github.com/snitch-ids/snitch
+Requires=snitch-init.service
+After=snitch-init.service network.target
+
+[Service]
+ExecStart=@BINDIR@/snitch @SNITCH_WATCH@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

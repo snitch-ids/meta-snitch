@@ -8,5 +8,6 @@ IMAGE_FEATURES += "ssh-server-dropbear empty-root-password allow-empty-password 
 IMAGE_INSTALL += "\
     packagegroup-core-boot \
     bpftool \
+    snitch \
     ${CORE_IMAGE_EXTRA_INSTALL} \
 "
