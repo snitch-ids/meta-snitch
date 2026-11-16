@@ -22,7 +22,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 0 | Feasibility spike | done, see `docs/phase0.md` |
 | 1 | `snitch --watch-ebpf` (monitor mode, 12 LSM programs) | done, `snitch` `ebpf-lsm` |
 | 2 | `snitch_git.bb`, first-boot `snitch --init`, `snitch.service` | done, VM-tested on qemux86-64 |
-| 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 (`scripts/snitch-protect-vm-test.sh`) |
+| 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat + canary self-test (write a watched canary, expect the event) | next |
 | 5 | Hardening; build-time hash baseline (moved here from Phase 3) | |
 
@@ -41,8 +41,8 @@ Known gaps:
 - **Mount rules only cover the initial mount namespace.** Other namespaces hold
   copies; unmounting there releases nothing.
 - **Truncate hook untested:** `path_truncate` hasn't been tested, because busybox has no `truncate`.
-- **ARM not built:** armv7 and aarch64 were only checked by recipe settings
-  (`bitbake-getvar`), never built. Phase 3 has only run on qemux86-64.
+- **armv7 not built:** it was only checked by recipe settings
+  (`bitbake-getvar`). aarch64 is built and passes the Phase 3 VM test.
 - **Baseline from first boot:** the hashes come from the device at first boot, not from the image.
 - **`cargo publish`** of snitch would fail: the path dependencies
   (`snitch-ebpf-common`, `snitch-ebpf-loader`) have no version.
@@ -133,6 +133,10 @@ kas shell kas/qemux86-64.yml -c "runqemu $D/snitch-image-dev-qemux86-64.rootfs.q
   $D/bzImage-initramfs-qemux86-64.bin /data/build/snitch-scratch/vm/img.ext4 nographic slirp snapshot qemuparams='-m 1024'"
 ssh -p 2222 root@127.0.0.1 sh -s < scripts/snitch-protect-vm-test.sh
 ```
+For aarch64, use `kas/qemuarm64.yml`, `images/qemuarm64` and
+`Image-initramfs-qemuarm64.bin`. Under TCG, boot plus first-boot hashing takes
+a few minutes.
+
 Test scripts:
 - `scripts/snitch-protect-vm-test.sh`: Phase 3. Every attack must print
   `ok (refused)`. It also checks monitoring, restart via the fd store, and
