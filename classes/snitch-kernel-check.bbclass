@@ -13,6 +13,25 @@ SNITCH_KERNEL_REQUIRED ?= "\
     CONFIG_SECURITY_PATH \
     CONFIG_BPF_LSM \
     CONFIG_KPROBES \
+    CONFIG_SECURITY_LOCKDOWN_LSM \
+    CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY \
+    CONFIG_SECURITY_YAMA \
+"
+
+# CONFIG_LSM entry -> option that builds it. The kernel ignores unknown or
+# unbuilt entries silently.
+SNITCH_LSM_OPTIONS = "\
+    landlock:CONFIG_SECURITY_LANDLOCK \
+    lockdown:CONFIG_SECURITY_LOCKDOWN_LSM \
+    yama:CONFIG_SECURITY_YAMA \
+    loadpin:CONFIG_SECURITY_LOADPIN \
+    safesetid:CONFIG_SECURITY_SAFESETID \
+    selinux:CONFIG_SECURITY_SELINUX \
+    smack:CONFIG_SECURITY_SMACK \
+    tomoyo:CONFIG_SECURITY_TOMOYO \
+    apparmor:CONFIG_SECURITY_APPARMOR \
+    ipe:CONFIG_SECURITY_IPE \
+    bpf:CONFIG_BPF_LSM \
 "
 
 python do_snitch_kernel_check() {
@@ -26,9 +45,25 @@ python do_snitch_kernel_check() {
     missing = [opt for opt in d.getVar('SNITCH_KERNEL_REQUIRED').split()
                if not re.search(r'^%s=y$' % re.escape(opt), config, re.M)]
 
+    def enabled(opt):
+        return re.search(r'^%s=y$' % re.escape(opt), config, re.M) is not None
+
     lsm = re.search(r'^CONFIG_LSM="([^"]*)"', config, re.M)
-    if not lsm or 'bpf' not in lsm.group(1).split(','):
+    lsms = lsm.group(1).split(',') if lsm else []
+    if 'bpf' not in lsms:
         missing.append('CONFIG_LSM (must contain "bpf")')
+    options = dict(e.split(':') for e in d.getVar('SNITCH_LSM_OPTIONS').split())
+    for name in lsms:
+        if name == 'capability':
+            continue
+        if name not in options:
+            missing.append('CONFIG_LSM entry "%s" (not an LSM this check knows)' % name)
+        elif not enabled(options[name]):
+            missing.append('%s (CONFIG_LSM lists "%s")' % (options[name], name))
+
+    # Lockdown refuses unsigned modules.
+    if enabled('CONFIG_MODULES') and not enabled('CONFIG_MODULE_SIG'):
+        missing.append('CONFIG_MODULE_SIG (lockdown refuses unsigned modules)')
 
     if missing:
         bb.fatal("snitch: kernel config %s is missing: %s"

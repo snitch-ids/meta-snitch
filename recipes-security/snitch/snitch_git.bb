@@ -12,7 +12,7 @@ SRC_URI = "git://github.com/snitch-ids/snitch.git;protocol=https;branch=ebpf-lsm
            file://snitch.service \
            file://snitch-init.service \
 "
-SRCREV = "bd6aa99893e92893689e7515fa886d60845d4780"
+SRCREV = "28165d1fe43c6ed3aba7a16059f2466509a248d2"
 PV = "0.1.9+git"
 
 # Regenerate after Cargo.lock changes:
@@ -27,7 +27,9 @@ inherit cargo cargo-bpf pkgconfig systemd
 # cargo-bpf.bbclass builds little-endian BPF only.
 SNITCH_EBPF_ARCHES ?= "x86_64 aarch64"
 PACKAGECONFIG ??= "${@'ebpf' if d.getVar('TARGET_ARCH') in d.getVar('SNITCH_EBPF_ARCHES').split() else ''}"
-PACKAGECONFIG[ebpf] = "--features ebpf"
+# Also builds snitch-ebpf-load (package snitch-loader), which pins the BPF
+# programs from the initramfs (snitch-initramfs).
+PACKAGECONFIG[ebpf] = "-p snitch -p snitch-ebpf-loader --features snitch/ebpf"
 
 CARGO_BPF_PROGRAMS = "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', 'snitch-ebpf/Cargo.toml:snitch-ebpf:SNITCH_BPF_OBJ', '', d)}"
 
@@ -39,6 +41,9 @@ DEPENDS += "openssl"
 SNITCH_DIRECTORIES ?= "/etc /usr"
 SNITCH_ROOT ?= "${localstatedir}/lib/snitch"
 SNITCH_WATCH ?= "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', '--watch-ebpf', '--watch-files', d)}"
+# --watch-ebpf reports readiness and keeps its BPF map fds in systemd's fd
+# store; --watch-files does neither.
+SNITCH_SERVICE_TYPE = "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', 'notify', 'simple', d)}"
 
 do_install:append () {
 	install -d ${D}${sysconfdir}/snitch
@@ -62,10 +67,20 @@ EOF
 		sed -e 's|@BINDIR@|${bindir}|g' \
 		    -e 's|@SNITCH_ROOT@|${SNITCH_ROOT}|g' \
 		    -e 's|@SNITCH_WATCH@|${SNITCH_WATCH}|g' \
+		    -e 's|@SNITCH_SERVICE_TYPE@|${SNITCH_SERVICE_TYPE}|g' \
 		    ${UNPACKDIR}/$unit > ${D}${systemd_system_unitdir}/$unit
 		chmod 0644 ${D}${systemd_system_unitdir}/$unit
 	done
+
+	if [ -e ${D}${bindir}/snitch-ebpf-load ]; then
+		install -d ${D}${sbindir}
+		mv ${D}${bindir}/snitch-ebpf-load ${D}${sbindir}/
+	fi
 }
+
+PACKAGES =+ "${PN}-loader"
+SUMMARY:${PN}-loader = "Loads and pins snitch's BPF programs at boot (for the initramfs)"
+FILES:${PN}-loader = "${sbindir}/snitch-ebpf-load"
 
 # snitch-init.service has no [Install] section; snitch.service requires it.
 SYSTEMD_SERVICE:${PN} = "snitch.service"

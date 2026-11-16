@@ -1,13 +1,23 @@
 [Unit]
 Description=snitch file integrity monitoring
 Documentation=https://github.com/snitch-ids/snitch
+# Early: with the BPF programs pinned at boot, the first process to open
+# their maps owns them. Start before ordinary services.
+DefaultDependencies=no
 Requires=snitch-init.service
-After=snitch-init.service network.target
+After=snitch-init.service local-fs.target systemd-journald.socket
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
 
 [Service]
+Type=@SNITCH_SERVICE_TYPE@
 ExecStart=@BINDIR@/snitch @SNITCH_WATCH@
-Restart=on-failure
+Restart=always
 RestartSec=5
+# --watch-ebpf keeps its BPF map fds here: after the first start nobody can
+# open the pinned maps again, so restarts get them back from systemd.
+FileDescriptorStoreMax=8
+FileDescriptorStorePreserve=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target

@@ -1,0 +1,44 @@
+#!/bin/sh
+# initramfs-framework module: load snitch's BPF programs and pin them after
+# the root file system is mounted (90-rootfs) and before switch_root
+# (99-finish moves /sys, and with it /sys/fs/bpf, into the root file system).
+# From then on snitch's self-protection programs keep them attached;
+# snitch.service claims the pinned maps.
+
+snitch_enabled() {
+	return 0
+}
+
+snitch_run() {
+	if [ -z "$ROOTFS_DIR" ]; then
+		msg "snitch: no root file system mounted, not loading"
+		return
+	fi
+
+	mkdir -p /sys/fs/bpf
+	if ! mountpoint -q /sys/fs/bpf; then
+		if ! mount -t bpf -o mode=0700 bpf /sys/fs/bpf; then
+			msg "snitch: mounting bpffs failed, not loading"
+			return
+		fi
+	fi
+
+	# The sysctl guard attaches to the cgroup2 root, which exists without a
+	# mount; the mount only provides an fd for it. Unmounted again so
+	# systemd mounts /sys/fs/cgroup with its own options.
+	cg=/run/snitch-cgroup2
+	mkdir -p $cg
+	if ! mount -t cgroup2 none $cg; then
+		msg "snitch: mounting cgroup2 failed, not loading"
+		return
+	fi
+	if out=$(/usr/sbin/snitch-ebpf-load --root "$ROOTFS_DIR" --cgroup $cg 2>&1); then
+		msg "snitch: $out"
+	else
+		# Boot continues; snitch.service then loads the monitoring programs
+		# itself, without self-protection, and says so.
+		msg "snitch: loading BPF programs failed: $out"
+	fi
+	umount $cg
+	rmdir $cg
+}

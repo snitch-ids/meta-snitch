@@ -4,8 +4,9 @@ Yocto layer for [snitch](https://github.com/snitch-ids/snitch): file integrity
 monitoring with eBPF (BPF LSM), loaded from an initramfs bundled into the
 kernel image so it runs before any code from the root filesystem.
 
-Status: **Phase 2**: snitch is built and started as a service from the root
-filesystem (monitor mode). Loading it from the initramfs is Phase 3.
+Status: **Phase 3**: the BPF programs are loaded and pinned from the bundled
+initramfs, with self-protection; `snitch.service` owns their maps. The kernel
+runs with lockdown (integrity) and yama. Heartbeat and self-test are Phase 4.
 Current state, decisions and gotchas: [AGENTS.md](AGENTS.md).
 
 Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
@@ -26,13 +27,15 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 
 | Path | Purpose |
 |---|---|
-| `recipes-kernel/linux/linux-yocto_%.bbappend` | BPF, BTF (`KERNEL_DEBUG = "True"`), BPF LSM, `CONFIG_LSM` incl. `bpf` |
-| `classes/snitch-kernel-check.bbclass` | Fails the build if the final kernel `.config` lacks a required option |
+| `recipes-kernel/linux/linux-yocto_%.bbappend` | BPF, BTF (`KERNEL_DEBUG = "True"`), BPF LSM, `CONFIG_LSM="landlock,lockdown,yama,bpf"`, lockdown forced to integrity, yama, module signing |
+| `classes/snitch-kernel-check.bbclass` | Fails the build if the final kernel `.config` lacks a required option or a `CONFIG_LSM` entry isn't built |
 | `recipes-devtools/bpf-linker/` | `bpf-linker-native`, linked against the same LLVM as `rust-native` |
 | `classes/cargo-bpf.bbclass` | Builds Rust BPF programs (`bpfel-unknown-none`, `-Z build-std=core`) inside cargo recipes |
 | `recipes-devtools/rust/rust-library-crates.inc` | Crates the Rust standard library workspace needs for `-Z build-std`; tied to the Rust version |
 | `scripts/cargo-lock-to-crates-inc` | Generates `*-crates.inc` from one or more `Cargo.lock` files |
 | `recipes-security/snitch/` | snitch with `--watch-ebpf` (x86-64, aarch64) or `--watch-files` (other), first-boot hashing, systemd units |
+| `recipes-core/initrdscripts/initramfs-module-snitch_1.0.bb` | initramfs-framework module `95-snitch`: runs `snitch-ebpf-load` after the root fs is mounted, before `switch_root` |
+| `recipes-core/images/snitch-initramfs.bb` | The initramfs; bundled into the kernel by `kas/qemux86-64.yml` and `kas/qemuarm64.yml` |
 | `recipes-core/images/snitch-image-dev.bb` | Dev image: ssh (dropbear), passwordless root, bpftool, snitch |
 
 ## snitch
@@ -47,7 +50,30 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 - `snitch-init.service`: `snitch --init` on first boot (skipped once the
   database exists).
 - `snitch.service`: `snitch --watch-ebpf` (`--watch-files` without the `ebpf`
-  PACKAGECONFIG, e.g. on armv7).
+  PACKAGECONFIG, e.g. on armv7). It starts early (before `sysinit.target`)
+  and keeps the BPF map fds in systemd's fd store across restarts.
+- package `snitch-loader`: `/usr/sbin/snitch-ebpf-load`, for the initramfs.
+
+## Boot and self-protection
+
+With `INITRAMFS_IMAGE = "snitch-initramfs"` and `INITRAMFS_IMAGE_BUNDLE = "1"`
+(the default in the kas machine files), the kernel image carries an initramfs
+that mounts the root fs, then runs `snitch-ebpf-load`. That attaches the
+monitoring programs plus self-protection, pins them in `/sys/fs/bpf/snitch`,
+and only then switches to the root fs. `snitch.service` claims the pinned
+maps. After that, even root can't:
+
+- open snitch's maps, or detach or replace its BPF programs
+- remove or rename the pins, or unmount bpffs, `/sys` or `/`, or move them
+- write `kernel.ftrace_enabled` (which would disarm all BPF LSM programs)
+- kill or ptrace snitch, or ptrace init (which holds the stored map fds)
+
+Each refused attempt is reported as "Tamper attempt blocked". Lockdown
+(integrity) closes the other doors: unsigned modules, `/dev/mem`, kexec of
+unsigned kernels.
+
+If loading fails at boot, the system still boots, and `snitch --watch-ebpf`
+loads the monitoring programs itself, without protection.
 
 The first boot hashes the files as found on the device, so the baseline is
 only as trustworthy as the device at that moment.
@@ -59,7 +85,8 @@ SNITCH_SRC=$HOME/src/snitch/snitch \
   kas build kas/qemux86-64.yml:kas/snitch-src.yml
 ```
 
-In-VM checks: `scripts/snitch-service-vm-test.sh` (the service) and
+In-VM checks: `scripts/snitch-protect-vm-test.sh` (boot loading and
+self-protection), `scripts/snitch-service-vm-test.sh` (the service) and
 `scripts/snitch-ebpf-vm-test.sh` (`--watch-ebpf` with a test config).
 
 ## Rust updates

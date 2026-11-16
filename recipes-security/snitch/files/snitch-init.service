@@ -2,7 +2,10 @@
 Description=snitch: hash the watched files (first boot)
 Documentation=https://github.com/snitch-ids/snitch
 ConditionPathExists=!@SNITCH_ROOT@/db
-After=local-fs.target
+DefaultDependencies=no
+After=local-fs.target systemd-journald.socket
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
