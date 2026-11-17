@@ -15,3 +15,5 @@ local_conf_header:
     INHERIT += "externalsrc"
     EXTERNALSRC:pn-snitch = "${SNITCH_SRC}"
     EXTERNALSRC_BUILD:pn-snitch = "${WORKDIR}/build"
+    EXTERNALSRC:pn-snitch-native = "${SNITCH_SRC}"
+    EXTERNALSRC_BUILD:pn-snitch-native = "${WORKDIR}/build"

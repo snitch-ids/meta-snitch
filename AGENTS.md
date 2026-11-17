@@ -25,7 +25,8 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 2 | `snitch_git.bb`, first-boot `snitch --init`, `snitch.service` | done, VM-tested on qemux86-64 |
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
-| 5 | Hardening; build-time hash baseline (moved here from Phase 3) | next |
+| 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
+| 6 | dm-verity root fs, `/etc` overlay, signed boot with a fixed command line (see "Hardening options") | proposed |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -49,15 +50,32 @@ Known gaps:
   backend. Reported to the user, not changed.
 - **Backend heartbeat:** the deadline check assumes one backend instance.
   Heartbeat alerts go to Redis directly; other messages go through Kafka.
-- **Unit drop-ins:** root can add a drop-in that changes `ExecStart`. The new
-  main process then gets the map fds from the fd store. snitch only sees it as
-  a new file in `/etc`. Phase 5: read-only or verified rootfs.
+- **Code snitch.service runs is only as safe as the root fs.** The exec lock
+  stops drop-ins from running other programs or preloading libraries from
+  outside the hash database. But a library that snitch or systemd-executor
+  loads can still be changed in place (same inode, so it's still allowed).
+  That's reported ("Hash mismatch"), not prevented. dm-verity closes it.
+- **Restart with another `--config`:** allowed by the exec lock (it's the
+  snitch binary). The heartbeat carries the config's path and digest, and
+  the backend alerts "Configuration changed". Without a backend, it goes
+  unnoticed.
+- **Hash database in `/var/lib/snitch` is writable by root.** Removing
+  entries and restarting snitch watches less; the heartbeat's `watched`
+  count shows it in the restart alert.
+- **Raw block device writes** bypass all hooks. `CONFIG_BLK_DEV_WRITE_MOUNTED=n`
+  would only block the mounted partition (not the whole disk) and breaks
+  fsck of a read-only root, so it's not set.
+- **No signed boot:** `lsm=` or `systemd.setenv=LD_PRELOAD=` on the kernel
+  command line, or a replaced kernel image, defeat everything at the next
+  boot. The exec-mapping rule only applies after the first claim, so a
+  preload from the command line reaches the first snitch of a boot.
 - **Mount rules only cover the initial mount namespace.** Other namespaces hold
   copies; unmounting there releases nothing.
 - **Truncate hook untested:** `path_truncate` hasn't been tested, because busybox has no `truncate`.
 - **armv7 not built:** it was only checked by recipe settings
   (`bitbake-getvar`). aarch64 is built and passes the Phase 3 VM test.
-- **Baseline from first boot:** the hashes come from the device at first boot, not from the image.
+- **Startup check doesn't look for new files** (only changed and missing
+  ones). New files are reported live by the BPF programs while snitch runs.
 - **`cargo publish`** of snitch would fail: the path dependencies
   (`snitch-ebpf-common`, `snitch-ebpf-loader`) have no version.
 
@@ -131,8 +149,56 @@ Known gaps:
   - Whatever is missing at the next round fails the test, unless events were
     dropped. "Self-test failed" is reported once per distinct problem, and
     the result travels in every heartbeat.
+- **Build-time baseline** (`classes/snitch-baseline.bbclass`): `snitch-native
+  --init --root ${IMAGE_ROOTFS}` in `IMAGE_PREPROCESS_COMMAND` (after all
+  rootfs postprocessing; `reproducible_final_image_task` only sets mtimes).
+  The DB keys leave the prefix out. `snitch-init.service` is then skipped
+  (`ConditionPathExists=!db`). The first boot rewrites `/etc/machine-id` and
+  `/etc/ld.so.cache` (`ldconfig.service`): `snitch-firstboot.service` runs
+  `snitch --accept` on them once (marker `${SNITCH_ROOT}/accept-at-first-boot`,
+  an `EnvironmentFile`), ordered after `ldconfig.service`.
+- **Startup check:** `--watch-ebpf` hashes every DB file in a blocking task at
+  each start and reports changed and missing files ("while snitch wasn't
+  watching"). The DB is never updated by the daemon: a difference is
+  reported at every start until `snitch --accept PATH`.
+- **Exec lock** (loader `--trusted-exe`, map `TRUSTED_EXES`, global `EXEC_LOCK`):
+  - `bprm_check_security`: in a cgroup named `snitch.service` (or below it,
+    8 levels), only trusted inodes may be executed. Trusted = `/usr/bin/snitch`
+    and `/usr/lib/systemd/systemd-executor` as found at boot (systemd ≥ 255
+    starts every service through the executor).
+  - `protect_mmap_file`: once `CTL_LOCKED`, `PROT_EXEC` file mappings in that
+    cgroup must be `WATCH_FILE` in `WATCHED` (or trusted). ld.so ignores a
+    preload it can't map, so snitch starts anyway, and reports it.
+  - `protect_file_open` / `protect_path_truncate`: nobody writes or truncates
+    a trusted inode (the lock trusts the inode, not its content). Unlink and
+    rename stay allowed: a new inode just can't run, so updating snitch
+    needs a reboot.
+  - The cgroup is found by name (kernfs node names walked upwards), because
+    systemd creates a new cgroup with a new id at every start.
+- **Config digest:** `load_config_from_file` keeps path and SHA-256
+  (`Config::origin`); heartbeats send `config`, `config_path` and `watched`.
 - **Backend off by default.** An empty `token` in config.yaml turns off the
   snitch.cool backend, and the layer's default config uses that.
+
+## Hardening options (not in the layer)
+
+These are distro and board decisions; the layer doesn't force them.
+- **Signed boot with a fixed command line** (UEFI secure boot with a UKI, or
+  a signed FIT image with U-Boot). Without it, root can replace the kernel
+  (and with it the bundled initramfs) or its command line: `lsm=` without
+  `bpf`, `systemd.setenv=LD_PRELOAD=...`. The heartbeat then reports a
+  reboot, and maybe a mode change, but nothing stops it.
+- **dm-verity for the root file system** (meta-security `dm-verity-img.bbclass`
+  plus an initramfs module that opens the verity device before
+  `95-snitch`). `/usr` can't change at all, so library and binary
+  modifications, the exec lock's remaining gap, are gone. `/etc` then needs
+  an overlay (`overlayfs-etc`), and the hash database a writable `/var`.
+  snitch's hashing then matters for `/etc` and `/var`.
+- **Static snitch binary** (musl): no ld.so, so no preload or library
+  replacement at all. Needs a pure-Rust DNS resolver and static OpenSSL (or
+  rustls) in snitch's dependencies.
+- **Later:** the `bpf_get_fsverity_digest` kfunc to check binaries when they
+  are executed.
 
 ## Host and build
 
@@ -185,6 +251,10 @@ For aarch64, use `kas/qemuarm64.yml`, `images/qemuarm64` and
 a few minutes.
 
 Test scripts:
+- `scripts/snitch-hardening-vm-test.sh`: Phase 5 (baseline from the build,
+  startup check, exec lock attacks via drop-ins in `/run`, `--accept`). With
+  `SNITCH_URL`/`SNITCH_TOKEN` it also restarts snitch with another config
+  (backend: "Configuration changed"). Boot `bzImage-initramfs-*`.
 - `scripts/snitch-heartbeat-vm-test.sh`: Phase 4, needs a backend
   (`{ echo SNITCH_URL=... SNITCH_TOKEN=...; cat scripts/snitch-heartbeat-vm-test.sh; } | ssh ... sh -s`).
   Boot `bzImage-initramfs-*` for protected mode, plain `bzImage-*` for
@@ -210,6 +280,13 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   func_info. With BTF, root could replace an LSM program with one returning 0.
   If BTF is ever needed, first add a `bpf_prog` hook that refuses fds for
   snitch's programs. The VM test checks this.
+- **A running binary can't be opened for writing** (`ETXTBSY`, still in
+  6.18): `protect_file_open` matters while snitch is stopped or restarting.
+- **`kernfs_node.parent` is `__parent` since 6.15.** `struct_offsets()`
+  accepts `"new|old"` member names.
+- **Several programs on one hook** need distinct program names: the loader's
+  `PROTECT_PROGRAMS` is (program, hook), e.g. `protect_file_open` on
+  `file_open` next to the monitoring `file_open`.
 - **`BPF_LINK_DETACH` fails with `EOPNOTSUPP` on LSM (tracing) links** in
   6.18: they have no `.detach`. Refusing it still matters for the cgroup
   sysctl link, and for future kernels.
@@ -225,6 +302,12 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   `inode_free_security`) have none.
 - **Mount hooks:** old-API `mount --move` only reaches `sb_mount` (`MS_MOVE`,
   source as a string). Only the `move_mount()` syscall reaches the `move_mount` hook.
+- **Only the root mount at `/` is protected, not every mount of the root fs**
+  (`is_root_mount`: initial mount namespace, mounted on a root dentry).
+  util-linux `mount --bind` uses `open_tree()` + `move_mount()`. With a
+  check on the superblock alone, every bind mount from the root fs was
+  refused ("moving a mount"), and an old-API bind mount couldn't be
+  unmounted again.
 - **`bpf_map` hook** runs in `bpf_map_new_fd`, so it covers both `BPF_OBJ_GET`
   of a pin and `BPF_MAP_GET_FD_BY_ID`.
 - **`integrity` is no longer an LSM name in 6.18.** Valid names: `landlock`, `lockdown`,
@@ -255,6 +338,10 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
 - **Crate lists:** after any `Cargo.lock` change in snitch, regenerate
   `recipes-security/snitch/snitch-crates.inc` (command in `snitch_git.bb`).
 - **SRCREV:** after pushing snitch commits, update `SRCREV` in `snitch_git.bb`.
+- **Don't edit an externalsrc checkout while bitbake compiles it.** Run
+  bitbake once more afterwards; it notices the change and recompiles.
+- **Image tasks and native tools:** `do_image[depends] += "x-native:do_populate_sysroot"`
+  makes staging add `extend_recipe_sysroot`, so the tool is on PATH there.
 - **Rust bumps:** when oe-core bumps Rust, regenerate `rust-library-crates.inc`;
   `cargo-bpf.bbclass` refuses to build on a mismatch.
 - **rm_work** deletes work dirs and keeps only `temp/` logs. To inspect output,
@@ -265,6 +352,10 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   assignment), which overrides the machine files' `?=`.
 
 **Test VM and shell**
+- **A QEMU left running keeps port 2222.** runqemu then forwards ssh of the
+  new VM to another port without failing, and `ssh -p 2222` reaches the old
+  VM. Stop every VM at the end of a script, and refuse to boot while
+  `pgrep -f 'qemu-system-x86_6[4]'` finds one.
 - **busybox in the image** has no `truncate` or `paste`, and wants `head -n 5`, not `head -5`.
 - **busybox `umount`** prints "must be superuser to unmount" for any `EPERM`, including ours.
 - **Host-built binaries in the VM** need `ln -s lib /lib64`, because the image has

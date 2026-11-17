@@ -43,6 +43,14 @@ refused "lazy umount bpffs" umount -l /sys/fs/bpf
 refused "lazy umount /sys" umount -l /sys
 mkdir -p /tmp/mnt
 refused "move bpffs" mount --move /sys/fs/bpf /tmp/mnt
+# Bind mounts from the root fs don't hold the pins: util-linux (new mount
+# API, move_mount) can mount them, and they can be unmounted.
+mkdir -p /tmp/bind
+if mount --bind /etc /tmp/bind && umount /tmp/bind; then
+	echo "ok (allowed): bind mount from the root fs, and umount"
+else
+	echo "FAIL (refused): bind mount from the root fs, or its umount"
+fi
 
 step "bpf()"
 refused "link detach (pin)" bpftool link detach pinned $P/link_file_open

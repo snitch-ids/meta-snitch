@@ -11,8 +11,9 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=94e19b0b16e9c7c7807f5c7b690a8ee9"
 SRC_URI = "git://github.com/snitch-ids/snitch.git;protocol=https;branch=ebpf-lsm \
            file://snitch.service \
            file://snitch-init.service \
+           file://snitch-firstboot.service \
 "
-SRCREV = "ab9636f4ad6ab30f58ba7d0cb1568dfefca5c478"
+SRCREV = "95013930790af13e87b99a47a8b80162a9e3474f"
 PV = "0.1.9+git"
 
 # Regenerate after Cargo.lock changes:
@@ -31,13 +32,18 @@ PACKAGECONFIG ??= "${@'ebpf' if d.getVar('TARGET_ARCH') in d.getVar('SNITCH_EBPF
 # programs from the initramfs (snitch-initramfs).
 PACKAGECONFIG[ebpf] = "-p snitch -p snitch-ebpf-loader --features snitch/ebpf"
 
+# snitch-native hashes image root file systems (snitch-baseline.bbclass).
+BBCLASSEXTEND = "native"
+PACKAGECONFIG:class-native = ""
+
 CARGO_BPF_PROGRAMS = "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', 'snitch-ebpf/Cargo.toml:snitch-ebpf:SNITCH_BPF_OBJ', '', d)}"
 
 # reqwest with native-tls (through chatterbox)
 DEPENDS += "openssl"
 
-# Hashed by snitch-init.service on first boot, then watched by
-# snitch.service. With usrmerge, /bin, /sbin and /lib are inside /usr.
+# Hashed by snitch-init.service on first boot (or at build time, see
+# snitch-baseline.bbclass), then watched by snitch.service. With usrmerge,
+# /bin, /sbin and /lib are inside /usr.
 SNITCH_DIRECTORIES ?= "/etc /usr"
 SNITCH_ROOT ?= "${localstatedir}/lib/snitch"
 SNITCH_WATCH ?= "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', '--watch-ebpf', '--watch-files', d)}"
@@ -51,7 +57,8 @@ do_install:append () {
 # snitch configuration (meta-snitch). Template: snitch --demo-config
 #
 # snitch-init.service hashes these directories on first boot (when
-# snitch_root has no database yet); snitch.service reports changes.
+# snitch_root has no database yet, i.e. the image wasn't built with
+# snitch-baseline.bbclass); snitch.service reports changes.
 directories:
 $(for dir in ${SNITCH_DIRECTORIES}; do echo "  - $dir"; done)
 # Each sender (telegram, email, slack) is optional.
@@ -66,7 +73,7 @@ heartbeat_interval: 60
 EOF
 
 	install -d ${D}${systemd_system_unitdir}
-	for unit in snitch.service snitch-init.service; do
+	for unit in snitch.service snitch-init.service snitch-firstboot.service; do
 		sed -e 's|@BINDIR@|${bindir}|g' \
 		    -e 's|@SNITCH_ROOT@|${SNITCH_ROOT}|g' \
 		    -e 's|@SNITCH_WATCH@|${SNITCH_WATCH}|g' \
@@ -85,7 +92,9 @@ PACKAGES =+ "${PN}-loader"
 SUMMARY:${PN}-loader = "Loads and pins snitch's BPF programs at boot (for the initramfs)"
 FILES:${PN}-loader = "${sbindir}/snitch-ebpf-load"
 
-# snitch-init.service has no [Install] section; snitch.service requires it.
+# snitch-init.service and snitch-firstboot.service have no [Install]
+# section; snitch.service pulls them in.
 SYSTEMD_SERVICE:${PN} = "snitch.service"
-FILES:${PN} += "${systemd_system_unitdir}/snitch-init.service"
+FILES:${PN} += "${systemd_system_unitdir}/snitch-init.service \
+                ${systemd_system_unitdir}/snitch-firstboot.service"
 CONFFILES:${PN} = "${sysconfdir}/snitch/config.yaml"

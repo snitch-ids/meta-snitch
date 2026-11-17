@@ -1,7 +1,7 @@
 SUMMARY = "Development image for snitch eBPF work (root login without password, ssh, bpftool)"
 LICENSE = "MIT"
 
-inherit core-image
+inherit core-image snitch-baseline
 
 IMAGE_FEATURES += "ssh-server-dropbear empty-root-password allow-empty-password allow-root-login"
 

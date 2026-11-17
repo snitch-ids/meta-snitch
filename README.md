@@ -8,7 +8,9 @@ Status: **Phase 3**: the BPF programs are loaded and pinned from the bundled
 initramfs, with self-protection; `snitch.service` owns their maps. The kernel
 runs with lockdown (integrity) and yama. **Phase 4**: snitch tests itself every
 minute and, with a backend token, sends signed heartbeats; the backend alerts
-when they stop.
+when they stop. **Phase 5**: the hash baseline comes from the image build, and
+an exec lock keeps unit drop-ins from running anything but snitch in
+`snitch.service`.
 Current state, decisions and gotchas: [AGENTS.md](AGENTS.md).
 
 Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
@@ -31,6 +33,7 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 |---|---|
 | `recipes-kernel/linux/linux-yocto_%.bbappend` | BPF, BTF (`KERNEL_DEBUG = "True"`), BPF LSM, `CONFIG_LSM="landlock,lockdown,yama,bpf"`, lockdown forced to integrity, yama, module signing |
 | `classes/snitch-kernel-check.bbclass` | Fails the build if the final kernel `.config` lacks a required option or a `CONFIG_LSM` entry isn't built |
+| `classes/snitch-baseline.bbclass` | Hashes the image's watched files at build time (`snitch-native --init --root`) |
 | `recipes-devtools/bpf-linker/` | `bpf-linker-native`, linked against the same LLVM as `rust-native` |
 | `classes/cargo-bpf.bbclass` | Builds Rust BPF programs (`bpfel-unknown-none`, `-Z build-std=core`) inside cargo recipes |
 | `recipes-devtools/rust/rust-library-crates.inc` | Crates the Rust standard library workspace needs for `-Z build-std`; tied to the Rust version |
@@ -51,11 +54,17 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
   `heartbeat_interval: 60`. Replace it with a bbappend or provision it on
   the device.
 - `snitch-init.service`: `snitch --init` on first boot (skipped once the
-  database exists).
+  database exists, e.g. with `snitch-baseline.bbclass`).
+- `snitch-firstboot.service`: with a baseline from the build, accepts the
+  files the first boot rewrites (`SNITCH_BASELINE_ACCEPT`, default
+  `/etc/machine-id /etc/ld.so.cache`), once.
 - `snitch.service`: `snitch --watch-ebpf` (`--watch-files` without the `ebpf`
   PACKAGECONFIG, e.g. on armv7). It starts early (before `sysinit.target`)
-  and keeps the BPF map fds in systemd's fd store across restarts.
+  and keeps the BPF map fds in systemd's fd store across restarts. At every
+  start it compares the files with the baseline and reports what changed
+  while it wasn't watching, until you `snitch --accept` the change.
 - package `snitch-loader`: `/usr/sbin/snitch-ebpf-load`, for the initramfs.
+- `snitch-native`, for `snitch-baseline.bbclass`.
 
 ## Boot and self-protection
 
@@ -70,6 +79,11 @@ maps. After that, even root can't:
 - remove or rename the pins, or unmount bpffs, `/sys` or `/`, or move them
 - write `kernel.ftrace_enabled` (which would disarm all BPF LSM programs)
 - kill or ptrace snitch, or ptrace init (which holds the stored map fds)
+- run anything but `/usr/bin/snitch` (and systemd's executor) in
+  `snitch.service`, which systemd hands the map fds: a drop-in that changes
+  `ExecStart=` or adds `ExecStartPre=` makes the unit fail
+- load code from outside the hash database into `snitch.service`
+  (`LD_PRELOAD` from `/tmp`), or write to `/usr/bin/snitch`
 
 Each refused attempt is reported as "Tamper attempt blocked". Lockdown
 (integrity) closes the other doors: unsigned modules, `/dev/mem`, kexec of
@@ -78,8 +92,16 @@ unsigned kernels.
 If loading fails at boot, the system still boots, and `snitch --watch-ebpf`
 loads the monitoring programs itself, without protection.
 
-The first boot hashes the files as found on the device, so the baseline is
-only as trustworthy as the device at that moment.
+Images that inherit `snitch-baseline` (like `snitch-image-dev`) get the
+hash database from the build. Without it, the first boot hashes the files as
+found on the device, so the baseline is only as trustworthy as the device at
+that moment.
+
+What the layer can't do on its own (see AGENTS.md, "Hardening options"):
+an attacker with root can still change files on disk (they're reported, not
+prevented), write the block device directly, or, without signed boot, replace
+the kernel or its command line. dm-verity for the root file system and a
+signed kernel with a fixed command line close those.
 
 The recipe fetches the `ebpf-lsm` branch. To build a local checkout instead:
 
@@ -88,7 +110,8 @@ SNITCH_SRC=$HOME/src/snitch/snitch \
   kas build kas/qemux86-64.yml:kas/snitch-src.yml
 ```
 
-In-VM checks: `scripts/snitch-heartbeat-vm-test.sh` (heartbeat and
+In-VM checks: `scripts/snitch-hardening-vm-test.sh` (build-time baseline and
+exec lock), `scripts/snitch-heartbeat-vm-test.sh` (heartbeat and
 self-test; needs a backend), `scripts/snitch-protect-vm-test.sh` (boot
 loading and self-protection), `scripts/snitch-service-vm-test.sh` (the service) and
 `scripts/snitch-ebpf-vm-test.sh` (`--watch-ebpf` with a test config).

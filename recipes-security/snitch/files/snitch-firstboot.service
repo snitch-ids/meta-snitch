@@ -1,0 +1,19 @@
+[Unit]
+Description=snitch: accept the files the first boot writes
+Documentation=https://github.com/snitch-ids/snitch
+# Only on images whose hash database comes from the build
+# (snitch-baseline.bbclass), which leaves this file with the list. The
+# first boot rewrites a few files under the watched directories (machine
+# id, ld.so.cache); their new content becomes the baseline before
+# snitch.service compares the files with it.
+ConditionPathExists=@SNITCH_ROOT@/accept-at-first-boot
+DefaultDependencies=no
+After=local-fs.target systemd-journald.socket ldconfig.service systemd-machine-id-commit.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=@SNITCH_ROOT@/accept-at-first-boot
+ExecStart=@BINDIR@/snitch --accept $SNITCH_ACCEPT
+ExecStartPost=rm -f @SNITCH_ROOT@/accept-at-first-boot

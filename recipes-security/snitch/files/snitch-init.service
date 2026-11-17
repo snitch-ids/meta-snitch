@@ -3,7 +3,8 @@ Description=snitch: hash the watched files (first boot)
 Documentation=https://github.com/snitch-ids/snitch
 ConditionPathExists=!@SNITCH_ROOT@/db
 DefaultDependencies=no
-After=local-fs.target systemd-journald.socket
+# ldconfig.service rewrites /etc/ld.so.cache on the first boot.
+After=local-fs.target systemd-journald.socket ldconfig.service
 Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 

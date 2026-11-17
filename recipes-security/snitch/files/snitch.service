@@ -5,7 +5,8 @@ Documentation=https://github.com/snitch-ids/snitch
 # their maps owns them. Start before ordinary services.
 DefaultDependencies=no
 Requires=snitch-init.service
-After=snitch-init.service local-fs.target systemd-journald.socket
+Wants=snitch-firstboot.service
+After=snitch-init.service snitch-firstboot.service local-fs.target systemd-journald.socket
 Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 
@@ -14,10 +15,16 @@ Type=@SNITCH_SERVICE_TYPE@
 ExecStart=@BINDIR@/snitch @SNITCH_WATCH@
 Restart=always
 RestartSec=5
+# The OOM killer's signal doesn't go through the task_kill hook.
+OOMScoreAdjust=-1000
 # --watch-ebpf keeps its BPF map fds here: after the first start nobody can
 # open the pinned maps again, so restarts get them back from systemd.
 FileDescriptorStoreMax=8
 FileDescriptorStorePreserve=yes
+# Exec lock (from the initramfs): only the snitch binary found at boot runs
+# in this unit, and its executable mappings must come from files in the
+# hash database. A drop-in that changes ExecStart= or adds LD_PRELOAD makes
+# the unit fail, and snitch reports the attempt on its next start.
 
 [Install]
 WantedBy=sysinit.target

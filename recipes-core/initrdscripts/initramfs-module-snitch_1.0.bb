@@ -7,7 +7,9 @@ S = "${UNPACKDIR}"
 
 do_install() {
     install -d ${D}/init.d
-    install -m 0755 ${S}/snitch ${D}/init.d/95-snitch
+    sed -e 's|@BINDIR@|${bindir}|g' -e 's|@SYSTEMD_UNITDIR@|${systemd_unitdir}|g' \
+        ${S}/snitch > ${D}/init.d/95-snitch
+    chmod 0755 ${D}/init.d/95-snitch
 }
 
 FILES:${PN} = "/init.d/95-snitch"

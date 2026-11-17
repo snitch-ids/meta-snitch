@@ -32,7 +32,11 @@ snitch_run() {
 		msg "snitch: mounting cgroup2 failed, not loading"
 		return
 	fi
-	if out=$(/usr/sbin/snitch-ebpf-load --root "$ROOTFS_DIR" --cgroup $cg 2>&1); then
+	# Exec lock: snitch.service may only run these (systemd >= 255 starts
+	# every service through systemd-executor).
+	if out=$(/usr/sbin/snitch-ebpf-load --root "$ROOTFS_DIR" --cgroup $cg \
+			--trusted-exe "$ROOTFS_DIR@BINDIR@/snitch" \
+			--trusted-exe "$ROOTFS_DIR@SYSTEMD_UNITDIR@/systemd-executor" 2>&1); then
 		msg "snitch: $out"
 	else
 		# Boot continues; snitch.service then loads the monitoring programs
