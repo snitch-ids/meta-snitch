@@ -4,6 +4,10 @@
 # (99-finish moves /sys, and with it /sys/fs/bpf, into the root file system).
 # From then on snitch's self-protection programs keep them attached;
 # snitch.service claims the pinned maps.
+#
+# The loader mounts bpffs and (temporarily) cgroup2 itself, and trusts
+# snitch and systemd-executor in the root file system for the exec lock;
+# the same call as snitch's dracut and initramfs-tools hooks.
 
 snitch_enabled() {
 	return 0
@@ -14,35 +18,11 @@ snitch_run() {
 		msg "snitch: no root file system mounted, not loading"
 		return
 	fi
-
-	mkdir -p /sys/fs/bpf
-	if ! mountpoint -q /sys/fs/bpf; then
-		if ! mount -t bpf -o mode=0700 bpf /sys/fs/bpf; then
-			msg "snitch: mounting bpffs failed, not loading"
-			return
-		fi
-	fi
-
-	# The sysctl guard attaches to the cgroup2 root, which exists without a
-	# mount; the mount only provides an fd for it. Unmounted again so
-	# systemd mounts /sys/fs/cgroup with its own options.
-	cg=/run/snitch-cgroup2
-	mkdir -p $cg
-	if ! mount -t cgroup2 none $cg; then
-		msg "snitch: mounting cgroup2 failed, not loading"
-		return
-	fi
-	# Exec lock: snitch.service may only run these (systemd >= 255 starts
-	# every service through systemd-executor).
-	if out=$(/usr/sbin/snitch-ebpf-load --root "$ROOTFS_DIR" --cgroup $cg \
-			--trusted-exe "$ROOTFS_DIR@BINDIR@/snitch" \
-			--trusted-exe "$ROOTFS_DIR@SYSTEMD_UNITDIR@/systemd-executor" 2>&1); then
+	if out=$(/usr/sbin/snitch-ebpf-load --root "$ROOTFS_DIR" 2>&1); then
 		msg "snitch: $out"
 	else
-		# Boot continues; snitch.service then loads the monitoring programs
-		# itself, without self-protection, and says so.
+		# Boot continues; snitch.service then watches without
+		# self-protection (or with inotify), and says so.
 		msg "snitch: loading BPF programs failed: $out"
 	fi
-	umount $cg
-	rmdir $cg
 }

@@ -147,7 +147,7 @@ if [ -n "${SNITCH_URL:-}" ] && [ -n "${SNITCH_TOKEN:-}" ]; then
 	sleep 15
 	{ echo "# another configuration"; cat $C; } > /run/other.yaml
 	mkdir -p $DROPIN
-	printf '[Service]\nExecStart=\nExecStart=/usr/bin/snitch --watch-ebpf --config /run/other.yaml\n' > $DROPIN/attack.conf
+	printf '[Service]\nExecStart=\nExecStart=/usr/bin/snitch --watch --config /run/other.yaml\n' > $DROPIN/attack.conf
 	systemctl daemon-reload
 	restart_ok
 	sleep 15

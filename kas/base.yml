@@ -44,6 +44,10 @@ repos:
       meta-oe:
 
 local_conf_header:
+  snitch: |
+    # Kernel config for any kernel, the initramfs with snitch's loader,
+    # snitch with a build-time hash database in every core-image.
+    require conf/distro/include/snitch.inc
   base: |
     INIT_MANAGER = "systemd"
     PACKAGE_CLASSES = "package_ipk"
@@ -57,6 +61,10 @@ local_conf_header:
     # under taskset (or on another host) then fails with "metadata is not
     # deterministic". A constant keeps image signatures stable.
     ZSTD_THREADS = "4"
+    # gcc writes temporary assembly files to /tmp, on this host's (full)
+    # root disk; -pipe keeps them in memory. TARGET_CFLAGS have -pipe
+    # already, but the kernel builds with KERNEL_CC.
+    KERNEL_CC:append = " -pipe"
   diskmon: |
     BB_DISKMON_DIRS ??= "\
       STOPTASKS,${TMPDIR},1G,100K \

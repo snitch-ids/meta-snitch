@@ -4,10 +4,3 @@ header:
     - kas/base.yml
 
 machine: qemuarm64
-
-local_conf_header:
-  snitch-initramfs: |
-    # Load snitch's BPF programs from an initramfs bundled into the kernel
-    # image, before any program from the root file system runs.
-    INITRAMFS_IMAGE ?= "snitch-initramfs"
-    INITRAMFS_IMAGE_BUNDLE ?= "1"

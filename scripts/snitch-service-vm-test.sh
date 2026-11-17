@@ -4,7 +4,7 @@
 #   ssh -p 2222 root@localhost sh -s < scripts/snitch-service-vm-test.sh
 #
 # Expects: snitch-init.service hashed /etc and /usr on first boot,
-# snitch.service runs `snitch --watch-ebpf`, and each change below shows up
+# snitch.service runs `snitch --watch`, and each change below shows up
 # in its journal with the process that made it.
 
 step() { echo; echo "=== $*"; }

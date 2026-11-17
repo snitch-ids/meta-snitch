@@ -26,7 +26,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
-| 6 | dm-verity root fs, `/etc` overlay, signed boot with a fixed command line (see "Hardening options") | proposed |
+| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | step 4 (easy start) done, tested on Ubuntu 24.04 and qemux86-64; next: step 1 |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -124,10 +124,28 @@ Known gaps:
     That also blocks `/proc/PID/mem` and `pidfd_getfd`, which would steal the
     fds from systemd's fd store.
   - sysctl guard: writes to `kernel.ftrace_enabled` are refused.
-- **Kernel:** `CONFIG_LSM="landlock,lockdown,yama,bpf"`, lockdown forced to
-  integrity, yama, module signing (`features/module-signing/signing.scc`),
-  because integrity lockdown refuses unsigned modules. `snitch-kernel-check`
-  fails the build if a `CONFIG_LSM` entry isn't built.
+- **Kernel** (`classes/snitch-kernel.bbclass`, applied to every kernel recipe
+  by `snitch.inc` through `KERNEL_CLASSES`, a deferred inherit):
+  - lockdown forced to integrity, yama, module signing (integrity lockdown
+    refuses unsigned modules); `SNITCH_KERNEL_LOCKDOWN = "0"` turns that off.
+  - Kernels with the yocto-kernel-cache in `SRC_URI` (linux-yocto) get
+    `features/bpf/bpf.scc`, `features/module-signing/signing.scc`,
+    `KERNEL_DEBUG = "True"` (BTF, pahole) and `snitch-lsm.cfg` (+
+    `snitch-lockdown.cfg`). Other kernels get complete fragments
+    (`snitch-bpf.cfg`, `snitch-signing.cfg`) and `pahole-native`; without
+    kernel-yocto, the class merges them with the kernel's `merge_config.sh`
+    after `do_configure`.
+  - `CONFIG_LSM`: a `do_configure` postfunc keeps the kernel's own list
+    (minus entries that aren't built) and adds `SNITCH_LSMS` (`lockdown yama
+    bpf`), then runs olddefconfig. A fixed list would turn off a BSP's
+    SELinux or AppArmor.
+  - `snitch-kernel-check` fails the build if an option or `SNITCH_LSMS`
+    entry is missing; unknown `CONFIG_LSM` entries only warn.
+- **One include** (`conf/distro/include/snitch.inc`): `KERNEL_CLASSES`,
+  `INITRAMFS_IMAGE` (only on `SNITCH_EBPF_ARCHES`, set in layer.conf),
+  `CORE_IMAGE_EXTRA_INSTALL` snitch, `IMAGE_CLASSES` snitch-baseline (a
+  no-op for images without snitch, e.g. the initramfs). kas/base.yml
+  requires it. Backend: `SNITCH_BACKEND_URL`/`_TOKEN` in snitch_git.bb.
 - **Heartbeat** (`src/heartbeat.rs`, backend `service/heartbeat.rs`):
   - Every `heartbeat_interval` s (default 60) with a token.
   - Each snitch process is a session with a random 32-byte key. It registers
@@ -179,6 +197,96 @@ Known gaps:
   (`Config::origin`); heartbeats send `config`, `config_path` and `watched`.
 - **Backend off by default.** An empty `token` in config.yaml turns off the
   snitch.cool backend, and the layer's default config uses that.
+
+## Phase 6 plan (agreed 2026-11-17; posted in issue 13)
+
+Concept: if the system has dm-verity, snitch builds on it; if not, snitch
+runs standalone. dm-verity is never required. On every platform: Yocto
+(meta-snitch) is one integration, other Linux distributions must work the
+same way. Order: step 4 first.
+
+4. **Standalone: easy to start, on any distribution.**
+   - `snitch --check`: what works and what's missing, with the fix for each
+     (BTF, BPF LSM active or the `lsm=` value to add, lockdown, protection
+     loaded at boot, database, config, backend), and the mode snitch will
+     run in.
+   - Other distributions: current systemd units in the snitch repo
+     (`extra/snitch.service` is from the login-watcher days); initramfs
+     hooks for dracut and initramfs-tools (load before `switch_root`, like
+     `95-snitch`); getting started for Debian/Ubuntu and Fedora. Their
+     initramfs is usually built on the device and unsigned: a boot without
+     protection shows as reboot plus mode change; a signed UKI covers it.
+   - Yocto: kernel config for any kernel recipe (today a `linux-yocto`
+     bbappend), one include, backend URL and token without a bbappend.
+
+   As built (snitch fde8f97 on `ebpf-lsm`, backend c21b9f8 on `heartbeat`;
+   summary posted in issue 13):
+   - `snitch --check` (`src/check.rs`): sections Kernel, Protection,
+     Configuration, Hash database, Backend, snitch, Mode; levels
+     ok/info/warn/FAIL, exit 1 on any FAIL. BPF LSM "built but not active"
+     comes from the loader's BTF (`bpf_lsm_file_open`); the fix prints the
+     active LSMs plus `bpf` as `lsm=`. Backend: `GET /heartbeat` (new in the
+     backend, 204 or 401, registers nothing) and placeholder tokens.
+   - `snitch --watch`: BPF if the maps are pinned or the BPF LSM is active,
+     else inotify with a warning. Sends `READY=1` in both modes, so units
+     are `Type=notify` everywhere. meta-snitch's unit uses it too
+     (`SNITCH_WATCH ?= "--watch"`): without BPF at a boot snitch still
+     watches and the backend alerts on the mode change.
+   - Loader defaults, so every initramfs just runs
+     `snitch-ebpf-load --root DIR`: mounts bpffs if needed; cgroup2 from
+     `--cgroup`, `/sys/fs/cgroup`, or a temporary mount at
+     `/run/snitch-cgroup2`; trusted exes `usr/bin/snitch`,
+     `usr/local/bin/snitch`, `{usr/,}lib/systemd/systemd-executor` under the
+     root (missing ones skipped, deduped by inode).
+     `DEFAULT_MAX_WATCHED` = 262144 (NO_PREALLOC map).
+   - Older kernels: `file_release` (writer done) exists from 6.9 on. The
+     loader picks it or, before 6.9, the `file_free` program on
+     `file_free_security` (same `__fput`, after `release`; its argument is
+     "untrusted", fine with `bpf_probe_read_kernel`). Pin name follows the
+     program (`link_file_release` / `link_file_free`).
+     The `bpf` hook got a `bool kernel` argument after 6.8; the verifier
+     refuses reading an argument a hook doesn't have, so there's
+     `bpf_3args` too, picked by the BTF prototype's parameter count
+     (`Btf::func_params`). Only hook that differs between 6.8 and 6.18
+     (compared with `pfunct -F btf --prototypes` from pahole-native).
+     `missing_lsm_hooks()` (BTF `bpf_lsm_<hook>`): `--watch` falls back to
+     inotify and `--check` names the hooks, instead of a restart loop.
+   - snitch repo `extra/`: `systemd/snitch.service` (+ `snitch-init.service`),
+     `dracut/95snitch/` (pre-pivot hook), `initramfs-tools/` (hook +
+     init-bottom script); README "Linux distributions (systemd)" and
+     "Protection at boot".
+   - The config `snitch` prints without one lists only existing,
+     non-symlink directories; the Linux defaults watch `/root/.ssh`, not
+     all of `/root` (shell history and caches made noise).
+   - Tested: Ubuntu 24.04 cloud image in QEMU (driver in the session
+     scratchpad, `ubuntu/run.sh`; disk under
+     `/data/build/snitch-scratch/ubuntu/`); the class's merge path on plain
+     x86_64/arm64 defconfigs, with and without lockdown, and with a vendor
+     `CONFIG_LSM` incl. SELinux/AppArmor (`scratchpad/kmerge/test.py` runs
+     the bbclass's own python functions on a stub `d`).
+1. **Detect dm-verity per mounted file system** (`/`, or only `/usr` as on
+   Flatcar or with systemd's `usrhash=`): device-mapper UUID `CRYPT-VERITY-...`
+   from libcryptsetup (verify). Files on verity devices are left out of
+   hashing and watching. Heartbeat: mode and root hash(es); backend:
+   "Image changed".
+2. **Report what verity can't see** (BPF): mounts over watched or verified
+   paths after boot; exec and executable mappings of files outside verity
+   devices and the hash DB (report only; default on with verity, opt-in
+   standalone); dm-verity corruption from the kernel log.
+3. **meta-snitch: verity as an option.** meta-security (wrynose):
+   `IMAGE_CLASSES += "dm-verity-img"`, `security` in `DISTRO_FEATURES`,
+   `initramfs-module-dmverity` (`80-dmverity`, mounts the root before
+   `95-snitch`) and `cryptsetup` in snitch-initramfs, `dm-verity.env` (root
+   hash) in the initramfs, read-only root, `overlayfs-etc`, writable `/var`.
+   Bundled initramfs: signing the kernel covers the root hash. The
+   build-time DB is inside the verified image; on-device accepts go to a
+   small writable DB in `/var` (sled needs write access: the read-only
+   baseline needs a plain format). QEMU: boot `.ext4.verity` as the drive.
+   Signed boot: documented per boot method, not built.
+
+Risks: `/etc` on overlayfs vs. inode-based watching (copy-up: new inode
+underneath), test first; noise from the exec report.
+Not in Phase 6: IPE, signed boot on real hardware.
 
 ## Hardening options (not in the layer)
 
@@ -271,6 +379,15 @@ which is handy for testing a new binary: scp it in, reboot. A reboot with all
 protection active works: systemd-shutdown reports "All filesystems unmounted".
 
 ## Gotchas
+
+- **Ubuntu cloud images boot without an initramfs first**
+  (`/etc/default/grub.d/40-force-partuuid.cfg`, `GRUB_FORCE_PARTUUID`), so an
+  initramfs-tools hook never runs. Remove the file and `update-grub`.
+- **Root disk full → gcc can't write `/tmp`** ("error writing to
+  /tmp/cc*.s"). `kas/base.yml` adds `-pipe` to `KERNEL_CC`.
+- **QEMU from `sysroots-components/x86_64/qemu-system-native`** doesn't find
+  `libfdt` on its own; for VMs outside runqemu use
+  `tmp/work/x86_64-linux/qemu-helper-native/1.0/recipe-sysroot-native/usr`.
 
 **Kernel and BPF**
 - **`kernel.ftrace_enabled=0` silently disarms all BPF LSM programs.** Trampolines

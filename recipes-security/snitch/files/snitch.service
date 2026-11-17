@@ -11,7 +11,7 @@ Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 
 [Service]
-Type=@SNITCH_SERVICE_TYPE@
+Type=notify
 ExecStart=@BINDIR@/snitch @SNITCH_WATCH@
 Restart=always
 RestartSec=5

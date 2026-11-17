@@ -8,19 +8,23 @@ SNITCH_KERNEL_REQUIRED ?= "\
     CONFIG_BPF_SYSCALL \
     CONFIG_BPF_JIT \
     CONFIG_BPF_EVENTS \
+    CONFIG_CGROUP_BPF \
     CONFIG_DEBUG_INFO_BTF \
     CONFIG_SECURITY \
     CONFIG_SECURITY_PATH \
     CONFIG_BPF_LSM \
     CONFIG_KPROBES \
-    CONFIG_SECURITY_LOCKDOWN_LSM \
-    CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY \
-    CONFIG_SECURITY_YAMA \
+    ${@'CONFIG_SECURITY_LOCKDOWN_LSM CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY CONFIG_SECURITY_YAMA' if d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1' else ''} \
 "
+# CONFIG_LSM entries that must be there (and built)
+SNITCH_LSMS ?= "bpf"
 
 # CONFIG_LSM entry -> option that builds it. The kernel ignores unknown or
-# unbuilt entries silently.
+# unbuilt entries silently; snitch-kernel.bbclass drops unbuilt ones.
 SNITCH_LSM_OPTIONS = "\
+    integrity:CONFIG_INTEGRITY \
+    ima:CONFIG_IMA \
+    evm:CONFIG_EVM \
     landlock:CONFIG_SECURITY_LANDLOCK \
     lockdown:CONFIG_SECURITY_LOCKDOWN_LSM \
     yama:CONFIG_SECURITY_YAMA \
@@ -50,19 +54,21 @@ python do_snitch_kernel_check() {
 
     lsm = re.search(r'^CONFIG_LSM="([^"]*)"', config, re.M)
     lsms = lsm.group(1).split(',') if lsm else []
-    if 'bpf' not in lsms:
-        missing.append('CONFIG_LSM (must contain "bpf")')
+    for name in d.getVar('SNITCH_LSMS').split():
+        if name not in lsms:
+            missing.append('CONFIG_LSM (must contain "%s")' % name)
     options = dict(e.split(':') for e in d.getVar('SNITCH_LSM_OPTIONS').split())
     for name in lsms:
         if name == 'capability':
             continue
         if name not in options:
-            missing.append('CONFIG_LSM entry "%s" (not an LSM this check knows)' % name)
+            bb.warn('snitch: CONFIG_LSM entry "%s" is not an LSM this check knows' % name)
         elif not enabled(options[name]):
             missing.append('%s (CONFIG_LSM lists "%s")' % (options[name], name))
 
     # Lockdown refuses unsigned modules.
-    if enabled('CONFIG_MODULES') and not enabled('CONFIG_MODULE_SIG'):
+    if d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1' and enabled('CONFIG_MODULES') \
+            and not enabled('CONFIG_MODULE_SIG'):
         missing.append('CONFIG_MODULE_SIG (lockdown refuses unsigned modules)')
 
     if missing:

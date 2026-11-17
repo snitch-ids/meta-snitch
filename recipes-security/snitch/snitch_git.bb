@@ -13,7 +13,7 @@ SRC_URI = "git://github.com/snitch-ids/snitch.git;protocol=https;branch=ebpf-lsm
            file://snitch-init.service \
            file://snitch-firstboot.service \
 "
-SRCREV = "95013930790af13e87b99a47a8b80162a9e3474f"
+SRCREV = "fde8f97bb50116d5200a5456428bd1fffffdc145"
 PV = "0.1.9+git"
 
 # Regenerate after Cargo.lock changes:
@@ -26,7 +26,6 @@ inherit cargo cargo-bpf pkgconfig systemd
 
 # BPF LSM needs BPF trampolines, which 32-bit kernels don't have, and
 # cargo-bpf.bbclass builds little-endian BPF only.
-SNITCH_EBPF_ARCHES ?= "x86_64 aarch64"
 PACKAGECONFIG ??= "${@'ebpf' if d.getVar('TARGET_ARCH') in d.getVar('SNITCH_EBPF_ARCHES').split() else ''}"
 # Also builds snitch-ebpf-load (package snitch-loader), which pins the BPF
 # programs from the initramfs (snitch-initramfs).
@@ -46,10 +45,16 @@ DEPENDS += "openssl"
 # /bin, /sbin and /lib are inside /usr.
 SNITCH_DIRECTORIES ?= "/etc /usr"
 SNITCH_ROOT ?= "${localstatedir}/lib/snitch"
-SNITCH_WATCH ?= "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', '--watch-ebpf', '--watch-files', d)}"
-# --watch-ebpf reports readiness and keeps its BPF map fds in systemd's fd
-# store; --watch-files does neither.
-SNITCH_SERVICE_TYPE = "${@bb.utils.contains('PACKAGECONFIG', 'ebpf', 'notify', 'simple', d)}"
+# Backend for messages and heartbeats. Without a token, snitch only logs.
+# The token ends up in the image, and in bitbake's signature data (sstate):
+# don't share that sstate publicly.
+SNITCH_BACKEND_URL ?= "https://api.snitch.cool"
+SNITCH_BACKEND_TOKEN ?= ""
+SNITCH_HEARTBEAT_INTERVAL ?= "60"
+# --watch: BPF LSM programs where the kernel has them active (and snitch is
+# built with ebpf), inotify otherwise. If BPF isn't available at a boot,
+# snitch still watches, and the backend reports the mode change.
+SNITCH_WATCH ?= "--watch"
 
 do_install:append () {
 	install -d ${D}${sysconfdir}/snitch
@@ -65,11 +70,12 @@ $(for dir in ${SNITCH_DIRECTORIES}; do echo "  - $dir"; done)
 sender: {}
 snitch_root: ${SNITCH_ROOT}
 # With an empty token, messages are only logged (journalctl -u snitch).
-url: https://api.snitch.cool
-token: ""
+# Build variables: SNITCH_BACKEND_URL, SNITCH_BACKEND_TOKEN.
+url: ${SNITCH_BACKEND_URL}
+token: "${SNITCH_BACKEND_TOKEN}"
 # With a token: seconds between heartbeats. The backend alerts when they
 # stop (dead-man switch), and on restarts and reboots. 0 turns them off.
-heartbeat_interval: 60
+heartbeat_interval: ${SNITCH_HEARTBEAT_INTERVAL}
 EOF
 
 	install -d ${D}${systemd_system_unitdir}
@@ -77,7 +83,6 @@ EOF
 		sed -e 's|@BINDIR@|${bindir}|g' \
 		    -e 's|@SNITCH_ROOT@|${SNITCH_ROOT}|g' \
 		    -e 's|@SNITCH_WATCH@|${SNITCH_WATCH}|g' \
-		    -e 's|@SNITCH_SERVICE_TYPE@|${SNITCH_SERVICE_TYPE}|g' \
 		    ${UNPACKDIR}/$unit > ${D}${systemd_system_unitdir}/$unit
 		chmod 0644 ${D}${systemd_system_unitdir}/$unit
 	done
