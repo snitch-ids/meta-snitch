@@ -12,6 +12,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | Repo | Branch | Remote | What |
 |---|---|---|---|
 | `snitch` | `ebpf-lsm` | github.com/snitch-ids/snitch (pushed) | snitch itself; `--watch-ebpf`, BPF programs in `snitch-ebpf/`, boot loader `snitch-ebpf-load` in `snitch-ebpf-loader/` |
+| `snitch-backend` | `heartbeat` | github.com/snitch-ids/snitch-backend (pushed, no PR yet) | backend (snitch.cool); `POST /heartbeat` |
 | `meta-snitch` | `main` | none | this Yocto layer |
 | `ebpf-spike` | `main` | none | Phase 0 throwaway: `file_open` LSM + `ftrace_enabled` sysctl guard + raw `bpf()` cgroup link pinning |
 
@@ -23,8 +24,8 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 1 | `snitch --watch-ebpf` (monitor mode, 12 LSM programs) | done, `snitch` `ebpf-lsm` |
 | 2 | `snitch_git.bb`, first-boot `snitch --init`, `snitch.service` | done, VM-tested on qemux86-64 |
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
-| 4 | Heartbeat + canary self-test (write a watched canary, expect the event) | next |
-| 5 | Hardening; build-time hash baseline (moved here from Phase 3) | |
+| 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
+| 5 | Hardening; build-time hash baseline (moved here from Phase 3) | next |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -34,7 +35,20 @@ Known gaps:
 - **Stopping the daemon:** signals from pid 1 are allowed, so root can still
   `systemctl stop`/`kill` snitch. Kernel-sent signals (`cgroup.kill`, the OOM
   killer) don't go through `task_kill` at all. The programs stay attached and
-  protected, but nobody reads the events. Phase 4's heartbeat covers this.
+  protected, but nobody reads the events. The heartbeat catches this: the
+  backend alerts "Heartbeat missing", and "snitch restarted" for a new
+  sender.
+- **The heartbeat needs a backend token;** without one, a stopped snitch goes
+  unnoticed. The token is in `/etc/snitch/config.yaml`, so root on the device
+  can register new sessions. That's reported ("snitch restarted"), but it
+  can't be prevented.
+- **Backend endpoints without authentication (pre-existing):** `/tokens`
+  (create, list, delete), `/hostnames` and `GET /messages/{user_id}/{host}`
+  take the user id from the URL and check neither a session nor a token.
+  Whether that's exploitable depends on how production exposes the
+  backend. Reported to the user, not changed.
+- **Backend heartbeat:** the deadline check assumes one backend instance.
+  Heartbeat alerts go to Redis directly; other messages go through Kafka.
 - **Unit drop-ins:** root can add a drop-in that changes `ExecStart`. The new
   main process then gets the map fds from the fd store. snitch only sees it as
   a new file in `/etc`. Phase 5: read-only or verified rootfs.
@@ -96,6 +110,27 @@ Known gaps:
   integrity, yama, module signing (`features/module-signing/signing.scc`),
   because integrity lockdown refuses unsigned modules. `snitch-kernel-check`
   fails the build if a `CONFIG_LSM` entry isn't built.
+- **Heartbeat** (`src/heartbeat.rs`, backend `service/heartbeat.rs`):
+  - Every `heartbeat_interval` s (default 60) with a token.
+  - Each snitch process is a session with a random 32-byte key. It registers
+    the key in its first heartbeat, then signs every body with HMAC-SHA256
+    (`X-Snitch-Signature`) and increases `seq`.
+  - The backend never replaces a registered key. It alerts on: heartbeats
+    started; missing (deadline 2×interval+30 s, checked every 15 s); back;
+    new session (restart, or reboot by `boot_id`); forged or replayed (at
+    most once an hour); monitoring mode changed.
+  - On HTTP 409 (unknown session), the client registers again right away.
+  - Alerts are stored with the host's messages and pushed to the user's
+    notification settings.
+- **Self-test** (`src/ebpf/selftest.rs`):
+  - Every 60 s, snitch writes `/run/snitch/canary` (in `WATCHED` but in no
+    watched directory) and expects `OPEN_WRITE` and `CLOSE_WRITE` from its
+    own pid.
+  - In protected mode it also unlinks `/sys/fs/bpf/snitch/selftest` (`CONTROL`
+    pinned a second time) and expects `EPERM` plus `EV_TAMPER`.
+  - Whatever is missing at the next round fails the test, unless events were
+    dropped. "Self-test failed" is reported once per distinct problem, and
+    the result travels in every heartbeat.
 - **Backend off by default.** An empty `token` in config.yaml turns off the
   snitch.cool backend, and the layer's default config uses that.
 
@@ -119,6 +154,18 @@ Known gaps:
   The `ebpf` feature needs nightly with `rust-src` plus `bpf-linker`, and
   `snitch-ebpf-loader/build.rs` runs `cargo +nightly`. Yocto passes a prebuilt
   object via `SNITCH_BPF_OBJ` instead.
+- **snitch-backend build:** its crates aren't in `~/.cargo` (root disk!), so use
+  `CARGO_HOME=/data/build/cargo-home-backend CARGO_TARGET_DIR=/data/build/snitch-scratch/target-backend`.
+  It needs `protoc` with the well-known types. Ubuntu's debs are unpacked
+  without root in `/data/build/snitch-scratch/hostroot`: set `PROTOC`,
+  `PROTOC_INCLUDE` and `LD_LIBRARY_PATH`. The same tree has redis-server.
+  Tests: `cargo test -p snitch-backend service::heartbeat`; the other
+  backend tests need a live Redis.
+- **Local backend for VM tests:** `/data/build/snitch-scratch/start-backend.sh`
+  runs Redis (password in `backend-test.env`) and the backend on :8081,
+  without Kafka. Messages sent with `/messages` are lost, but heartbeat
+  alerts land in Redis. The VM reaches it at `http://10.0.2.2:8081`. Test
+  token: `POST /tokens?user_id=<uuid>`.
 - **Commits:** single-line messages with no attribution trailers. Commit and push
   only when the user asks.
 
@@ -138,6 +185,10 @@ For aarch64, use `kas/qemuarm64.yml`, `images/qemuarm64` and
 a few minutes.
 
 Test scripts:
+- `scripts/snitch-heartbeat-vm-test.sh`: Phase 4, needs a backend
+  (`{ echo SNITCH_URL=... SNITCH_TOKEN=...; cat scripts/snitch-heartbeat-vm-test.sh; } | ssh ... sh -s`).
+  Boot `bzImage-initramfs-*` for protected mode, plain `bzImage-*` for
+  unprotected (no pins; it disarms with `ftrace_enabled=0` and `SIGSTOP`).
 - `scripts/snitch-protect-vm-test.sh`: Phase 3. Every attack must print
   `ok (refused)`. It also checks monitoring, restart via the fd store, and
   lockdown/yama.
@@ -159,6 +210,9 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   func_info. With BTF, root could replace an LSM program with one returning 0.
   If BTF is ever needed, first add a `bpf_prog` hook that refuses fds for
   snitch's programs. The VM test checks this.
+- **`BPF_LINK_DETACH` fails with `EOPNOTSUPP` on LSM (tracing) links** in
+  6.18: they have no `.detach`. Refusing it still matters for the cgroup
+  sysctl link, and for future kernels.
 - **Never `lockdown=confidentiality`:** it blocks `bpf_probe_read_kernel`, which every program uses.
 - **`.rodata` is a map too.** It's frozen, but it appears in the programs'
   `map_ids` and could be opened by id, so it's in `PROTECTED_MAPS`.
@@ -189,6 +243,14 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   `BPF_OBJ_GET` EPERM.
 - **sd-notify 0.5** needs the `fdstore` feature for `notify_with_fds`/`FdStore`.
 
+**Rust and the backend**
+- **tokio intervals burst after a pause** (SIGSTOP, suspend). Self-test rounds
+  use `MissedTickBehavior::Delay`. Otherwise two rounds start back to back,
+  and the first is judged before its events arrive.
+- **snitch-backend on Rust 1.93:** redis calls whose result isn't used need a
+  named type (`let _: () = …`, `.del::<_, ()>`). The never-type fallback is
+  an error now.
+
 **Yocto**
 - **Crate lists:** after any `Cargo.lock` change in snitch, regenerate
   `recipes-security/snitch/snitch-crates.inc` (command in `snitch_git.bb`).
@@ -209,4 +271,7 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   no `/lib64`. Copy them with `scp -O -P 2222`, and install to `/usr/bin`, because
   non-interactive ssh has no `/usr/local/bin` on its PATH.
 - **`pgrep` / `pkill -f`:** use a bracket pattern (`'qemu-system-x86_6[4]'`)
-  so the pattern doesn't match your own shell.
+  so the pattern doesn't match your own shell. Anywhere else in the same
+  command line, the plain name still matches: a later command or a heredoc
+  that mentions the binary path makes `pkill` kill your shell (exit 144).
+  Keep `pkill` in its own call or script.

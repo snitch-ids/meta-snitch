@@ -6,7 +6,9 @@ kernel image so it runs before any code from the root filesystem.
 
 Status: **Phase 3**: the BPF programs are loaded and pinned from the bundled
 initramfs, with self-protection; `snitch.service` owns their maps. The kernel
-runs with lockdown (integrity) and yama. Heartbeat and self-test are Phase 4.
+runs with lockdown (integrity) and yama. **Phase 4**: snitch tests itself every
+minute and, with a backend token, sends signed heartbeats; the backend alerts
+when they stop.
 Current state, decisions and gotchas: [AGENTS.md](AGENTS.md).
 
 Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
@@ -45,8 +47,9 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 
 - `/etc/snitch/config.yaml`: watches `SNITCH_DIRECTORIES` (default `/etc /usr`),
   database in `SNITCH_ROOT` (default `/var/lib/snitch`), no senders, empty
-  backend token (messages are only logged). Replace it with a bbappend or
-  provision it on the device.
+  backend token (messages are only logged, no heartbeats),
+  `heartbeat_interval: 60`. Replace it with a bbappend or provision it on
+  the device.
 - `snitch-init.service`: `snitch --init` on first boot (skipped once the
   database exists).
 - `snitch.service`: `snitch --watch-ebpf` (`--watch-files` without the `ebpf`
@@ -85,8 +88,9 @@ SNITCH_SRC=$HOME/src/snitch/snitch \
   kas build kas/qemux86-64.yml:kas/snitch-src.yml
 ```
 
-In-VM checks: `scripts/snitch-protect-vm-test.sh` (boot loading and
-self-protection), `scripts/snitch-service-vm-test.sh` (the service) and
+In-VM checks: `scripts/snitch-heartbeat-vm-test.sh` (heartbeat and
+self-test; needs a backend), `scripts/snitch-protect-vm-test.sh` (boot
+loading and self-protection), `scripts/snitch-service-vm-test.sh` (the service) and
 `scripts/snitch-ebpf-vm-test.sh` (`--watch-ebpf` with a test config).
 
 ## Rust updates

@@ -12,7 +12,7 @@ SRC_URI = "git://github.com/snitch-ids/snitch.git;protocol=https;branch=ebpf-lsm
            file://snitch.service \
            file://snitch-init.service \
 "
-SRCREV = "28165d1fe43c6ed3aba7a16059f2466509a248d2"
+SRCREV = "ab9636f4ad6ab30f58ba7d0cb1568dfefca5c478"
 PV = "0.1.9+git"
 
 # Regenerate after Cargo.lock changes:
@@ -60,6 +60,9 @@ snitch_root: ${SNITCH_ROOT}
 # With an empty token, messages are only logged (journalctl -u snitch).
 url: https://api.snitch.cool
 token: ""
+# With a token: seconds between heartbeats. The backend alerts when they
+# stop (dead-man switch), and on restarts and reboots. 0 turns them off.
+heartbeat_interval: 60
 EOF
 
 	install -d ${D}${systemd_system_unitdir}
