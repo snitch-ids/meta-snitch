@@ -26,7 +26,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
-| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | step 4 (easy start) done, tested on Ubuntu 24.04 and qemux86-64; next: step 1 |
+| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | step 4 done; step 1 (detect dm-verity) done and tested on Ubuntu 24.04 (uncommitted); next: step 2 |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -264,7 +264,7 @@ same way. Order: step 4 first.
      x86_64/arm64 defconfigs, with and without lockdown, and with a vendor
      `CONFIG_LSM` incl. SELinux/AppArmor (`scratchpad/kmerge/test.py` runs
      the bbclass's own python functions on a stub `d`).
-1. **Detect dm-verity per mounted file system** (`/`, or only `/usr` as on
+1. **Detect dm-verity per mounted file system** (done, see "Step 1 as built") (`/`, or only `/usr` as on
    Flatcar or with systemd's `usrhash=`): device-mapper UUID `CRYPT-VERITY-...`
    from libcryptsetup (verify). Files on verity devices are left out of
    hashing and watching. Heartbeat: mode and root hash(es); backend:
@@ -283,6 +283,43 @@ same way. Order: step 4 first.
    small writable DB in `/var` (sled needs write access: the read-only
    baseline needs a plain format). QEMU: boot `.ext4.verity` as the drive.
    Signed boot: documented per boot method, not built.
+
+Step 1 as built (snitch `src/verity.rs`, backend `image_change`):
+- Detection: `/proc/self/mountinfo` → mounts overlapping the watched
+  directories whose `major:minor` has `/sys/dev/block/M:m/dm` →
+  `DM_TABLE_STATUS` ioctl on `/dev/mapper/control` (libc, root only; table
+  and status), the way `dmsetup table`/`status` do. Not the
+  `CRYPT-VERITY-` uuid: that misses `dm-mod.create=` and Android-style
+  tables, and has no root hash. All targets must be `verity`;
+  `ignore_corruption` (logs bad blocks, returns them) doesn't count. Signed
+  = `root_hash_sig_key_desc` in the table; corrupted = status `C`.
+- Files are matched by `st_dev`, so mounts over or below a verified path
+  are hashed and watched as usual. `Verity::roots()` replaces a verified
+  directory by the other mounts below it (Flatcar has a writable mount
+  under `/usr`); walks prune verified directories.
+- Not hashed: `--init` (on the device; `--init --root` at build time hashes
+  everything), the startup check, `--scan`. inotify: no watches there.
+- BPF mode: verified files stay in `WATCHED` (from the DB or the walk) as
+  `WATCH_FILE`, because the exec lock's mmap check looks them up there
+  (snitch's libraries on a verified `/usr`); no `WATCH_DIR` on verified
+  file systems.
+- Heartbeat: `verity: [{mount, root_hash, signed, corrupted}]`, passed to
+  `heartbeat::start` so the session's first heartbeat has it. Backend:
+  "Image changed" when a new session's (mount → root hash) map differs:
+  changed, new ("now dm-verity"), gone ("no longer dm-verity").
+- `--check`: section "dm-verity" (ok per mount, FAIL if corrupted, warn for
+  ignore_corruption, info "standalone" without).
+- Test (Ubuntu VM, `ubuntu/phase4.sh`): `veritysetup format/open` of an
+  ext4 image at `/srv/image`, tmpfs at `/srv/image/data`, `/srv/image` in
+  the config; corruption by writing the backing file + `drop_caches`.
+- Found on the way:
+  - Exec-lock trust was keyed by inode number only: with snitch stopped,
+    `install` (unlink + create) got the freed number back, the empty new
+    file was "trusted" and couldn't be written. `inode_free_security` now
+    drops `TRUSTED_EXES` entries like `WATCHED` ones (nlink 0). Updating
+    snitch = install + reboot (README).
+  - `--watch` falls back to inotify if loading or running the BPF programs
+    fails (it restarted forever before).
 
 Risks: `/etc` on overlayfs vs. inode-based watching (copy-up: new inode
 underneath), test first; noise from the exec report.
@@ -379,6 +416,17 @@ which is handy for testing a new binary: scp it in, reboot. A reboot with all
 protection active works: systemd-shutdown reports "All filesystems unmounted".
 
 ## Gotchas
+
+- **The verifier refuses `pointer |= pointer`.** LLVM merges two map
+  lookups' null checks (`a.is_none() && b.is_none()`) into an OR of the
+  pointers. Check one map at a time, with a side effect in between.
+- **`pkill -f PATTERN` matches the shell running it** if the command line
+  contains the pattern's text (also via `[x]` tricks, if other parts of the
+  same command match). Kill by PID, or keep pkill in its own command.
+- **The test backend's Redis has no persistence**: after restarting it,
+  create a user and token again (`POST /user`, `POST /tokens?user_id=...`),
+  store the token in `test-token` without printing it, and set it in the
+  VM's config.
 
 - **Ubuntu cloud images boot without an initramfs first**
   (`/etc/default/grub.d/40-force-partuuid.cfg`, `GRUB_FORCE_PARTUUID`), so an
