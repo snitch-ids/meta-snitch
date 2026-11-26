@@ -13,7 +13,7 @@ SRC_URI = "git://github.com/snitch-ids/snitch.git;protocol=https;branch=ebpf-lsm
            file://snitch-init.service \
            file://snitch-firstboot.service \
 "
-SRCREV = "1e233edc464cb0c3d8eae1debe2b4661abb37099"
+SRCREV = "e5ca149462a1c6df07630fa4222e4ce0556adebb"
 PV = "0.1.9+git"
 
 # Regenerate after Cargo.lock changes:

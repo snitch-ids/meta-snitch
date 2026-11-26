@@ -26,7 +26,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
-| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | step 4 done; step 1 (detect dm-verity) done and tested on Ubuntu 24.04 (uncommitted); next: step 2 |
+| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | steps 4 and 1 done (committed); step 2 (mounts, unknown code, dm-verity errors) done, tested on Ubuntu 24.04 and qemux86-64; next: step 3 |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -74,6 +74,13 @@ Known gaps:
 - **Truncate hook untested:** `path_truncate` hasn't been tested, because busybox has no `truncate`.
 - **armv7 not built:** it was only checked by recipe settings
   (`bitbake-getvar`). aarch64 is built and passes the Phase 3 VM test.
+- **Package upgrades flood the backend:** one message per file event
+  (dpkg's `.dpkg-new`, `.dpkg-tmp` links, renames), 1453 for one
+  unattended-upgrades run. The monitor awaits each send, so it lags behind
+  (minutes in the TCG VM). Needs aggregation (per process or package).
+- **Trusted programs after their update:** a systemd update replaces
+  `systemd-executor` (new inode, not trusted): snitch.service can't start
+  again until reboot, like after a snitch update.
 - **Startup check doesn't look for new files** (only changed and missing
   ones). New files are reported live by the BPF programs while snitch runs.
 - **`cargo publish`** of snitch would fail: the path dependencies
@@ -269,7 +276,7 @@ same way. Order: step 4 first.
    from libcryptsetup (verify). Files on verity devices are left out of
    hashing and watching. Heartbeat: mode and root hash(es); backend:
    "Image changed".
-2. **Report what verity can't see** (BPF): mounts over watched or verified
+2. **Report what verity can't see** (done, see "Step 2 as built") (BPF): mounts over watched or verified
    paths after boot; exec and executable mappings of files outside verity
    devices and the hash DB (report only; default on with verity, opt-in
    standalone); dm-verity corruption from the kernel log.
@@ -320,6 +327,57 @@ Step 1 as built (snitch `src/verity.rs`, backend `image_change`):
     snitch = install + reboot (README).
   - `--watch` falls back to inotify if loading or running the BPF programs
     fails (it restarted forever before).
+
+Step 2 as built (ABI 2; snitch `src/ebpf/mod.rs`, `src/verity.rs`):
+- Monitor programs (all modes, never refuse), now (program, hook) pairs in
+  `MONITOR_PROGRAMS`: `mount_watch` (sb_mount), `move_mount_watch`,
+  `umount_watch` (sb_umount), `code_exec` (bprm_check_security),
+  `code_mmap` (mmap_file), `code_mprotect` (file_mprotect). 31 programs at
+  boot.
+- Mounts: initial mount namespace only (systemd's per-service namespaces
+  bind-mount /usr etc. all the time). `WATCHED` gets `WATCH_MOUNT` (4) for
+  directories on dm-verity and the directories above the configured ones
+  (`/`, `/root` for `/root/.ssh`); a mount over any `WATCHED` inode is
+  `EV_MOUNT`. Remounts and propagation changes are skipped; MS_MOVE and
+  moves of protected mounts are left to the self-protection's tamper
+  report. The daemon looks 1 s later: mountinfo says what is mounted there,
+  or "isn't any more (or the mount failed)". `EV_UMOUNT` = root of the
+  unmounted mount is watched; the daemon reports only if the path now
+  resolves to another inode (a bind mount elsewhere is ignored) and then
+  watches that inode with `WATCH_MOUNT`. Needs `INIT_MNT_NS` in fallback
+  mode too: `load()` takes `/proc/1/ns/mnt`.
+- Unknown code: `CTL_CODE_REPORT` (set by the daemon after filling
+  `WATCHED`, 0 while filling). Known = `WATCH_FILE` or `TRUSTED_EXES`.
+  `CODE_SEEN` (LRU 4096, protected map, cleared on inode free) reports each
+  file once. Skipped where the exec lock refuses (in snitch.service). The
+  daemon reads `/proc/<tgid>/maps` 300 ms later for the full path (memfd:
+  `/memfd:name (deleted)`), else the exec filename / dentry name; at most 10
+  messages per 10 minutes, the rest logged and summed up. Config
+  `report_unknown_code` (unset: on when `/usr` is on dm-verity).
+- dm-verity errors: a thread reads `/dev/kmsg` from its end, matches
+  `device-mapper: verity: <data dev>: ...` against the verified mounts'
+  data devices (table word 1), one message a minute per mount; at start,
+  "since boot" from the status. Both watch modes (inotify mode now uses
+  tokio channels).
+- Test (Ubuntu VM, `ubuntu/phase5.sh` via `run5.sh`): all reported as
+  expected; 0 unknown-code messages in the first minute on stock Ubuntu
+  24.04. Ubuntu's mount(8) (util-linux 2.39) still uses mount(2);
+  `move_mount` tested with raw syscalls (fsopen/fsmount/move_mount).
+- Found on the way:
+  - **snitch locked out for 8 days:** unattended-upgrades replaced libc6
+    (rename over), the daemon was minutes behind (1453 per-file messages,
+    sent one by one, slow in the TCG VM), needrestart restarted
+    snitch.service, and ld.so's mapping of the new libc inode wasn't in
+    `WATCHED` yet: exec lock, exit 127, every restart until reboot. Now
+    `path_rename` puts the inode that replaces a `WATCH_FILE` into
+    `WATCHED` itself (same trust as the daemon's resync a second later). Not
+    for `TRUSTED_EXES` (`mv evil /usr/bin/snitch` would be trusted). The
+    backend did alert "Heartbeat missing" 73 s after the last heartbeat.
+  - **Half-loaded protection:** `pin_all` failed after attaching
+    (`map_data` didn't know `LruHashMap`), leaving the exec lock attached
+    with an empty `TRUSTED_EXES`: nothing could run in snitch.service until
+    reboot. `pin_all` now fills the protection maps first and removes the
+    pins (detaching everything) if attaching or pinning fails.
 
 Risks: `/etc` on overlayfs vs. inode-based watching (copy-up: new inode
 underneath), test first; noise from the exec report.
@@ -423,6 +481,10 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
 - **`pkill -f PATTERN` matches the shell running it** if the command line
   contains the pattern's text (also via `[x]` tricks, if other parts of the
   same command match). Kill by PID, or keep pkill in its own command.
+- **The Ubuntu test VM runs unattended-upgrades** (and needrestart): after a
+  pause it boots a newer kernel (`update-initramfs -u` only rebuilds the
+  newest one's initramfs) and the hash database is outdated; run
+  `snitch --init` with snitch stopped.
 - **The test backend's Redis has no persistence**: after restarting it,
   create a user and token again (`POST /user`, `POST /tokens?user_id=...`),
   store the token in `test-token` without printing it, and set it in the
