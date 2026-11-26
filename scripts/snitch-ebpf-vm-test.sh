@@ -56,4 +56,4 @@ kill $PID
 grep -vE 'DEBUG|reqwest|hyper|connect|backend' $LOG | sed 's/^\[[^]]*\] *//'
 echo
 echo "messages by title:"
-grep -oE 'INFO +snitch::ebpf\] [A-Za-z ]+:' $LOG | sed 's/.*\] //' | sort | uniq -c
+grep -oE 'INFO +snitch::(ebpf|dispatcher)\] [A-Za-z ]+:' $LOG | sed 's/.*\] //' | sort | uniq -c

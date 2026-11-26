@@ -13,7 +13,7 @@ SRC_URI = "git://github.com/snitch-ids/snitch.git;protocol=https;branch=ebpf-lsm
            file://snitch-init.service \
            file://snitch-firstboot.service \
 "
-SRCREV = "0c99bd113042d7ae36325af0718258becdd4f91a"
+SRCREV = "742aee3ef32023be5f93455631778234acf54a7e"
 PV = "0.1.9+git"
 
 # Regenerate after Cargo.lock changes:
@@ -77,6 +77,8 @@ token: "${SNITCH_BACKEND_TOKEN}"
 # stop (dead-man switch), and on restarts and reboots. 0 turns them off.
 heartbeat_interval: ${SNITCH_HEARTBEAT_INTERVAL}
 EOF
+	# The token lets anyone send messages and heartbeats in the host's name.
+	chmod 0600 ${D}${sysconfdir}/snitch/config.yaml
 
 	install -d ${D}${systemd_system_unitdir}
 	for unit in snitch.service snitch-init.service snitch-firstboot.service; do

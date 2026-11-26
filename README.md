@@ -10,10 +10,15 @@ runs with lockdown (integrity) and yama. **Phase 4**: snitch tests itself every
 minute and, with a backend token, sends signed heartbeats; the backend alerts
 when they stop. **Phase 5**: the hash baseline comes from the image build, and
 an exec lock keeps unit drop-ins from running anything but snitch in
-`snitch.service`. **Phase 6** (in progress): one include for any machine
-and kernel recipe, backend settings as variables, `snitch --check` on the
-device, and optionally a dm-verity root file system.
+`snitch.service`. **Phase 6**: one include for any machine and kernel
+recipe, backend settings as variables, `snitch --check` on the device, and
+optionally a dm-verity root file system. Messages about single files are
+batched per process (one summary per package upgrade).
 Current state, decisions and gotchas: [AGENTS.md](AGENTS.md).
+
+**Documentation:** snitch's book (`docs/` in the snitch repository) has a
+step-by-step guide for adding snitch to a Yocto image and a reference of
+every variable and setting. Build it with `mdbook serve docs` there.
 
 Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
 
@@ -79,7 +84,7 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 `snitch_git.bb` builds snitch with the `ebpf` feature on x86-64 and aarch64
 (BPF programs via `cargo-bpf.bbclass`) and installs:
 
-- `/etc/snitch/config.yaml`: watches `SNITCH_DIRECTORIES` (default `/etc /usr`),
+- `/etc/snitch/config.yaml` (mode 0600: it has the token): watches `SNITCH_DIRECTORIES` (default `/etc /usr`),
   database in `SNITCH_ROOT` (default `/var/lib/snitch`), no senders, empty
   backend token (messages are only logged, no heartbeats),
   `heartbeat_interval: 60`. Backend: `SNITCH_BACKEND_URL`,

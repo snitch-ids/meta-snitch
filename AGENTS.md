@@ -26,7 +26,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
-| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | steps 4, 1 and 2 done (committed); step 3 (meta-snitch: dm-verity option, overlay keys in snitch) done, tested on qemux86-64 |
+| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | done: steps 4, 1, 2 and 3 (committed); then message batching and the mdBook documentation (`snitch/docs/`), see "After Phase 6" |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -49,7 +49,8 @@ Known gaps:
   Whether that's exploitable depends on how production exposes the
   backend. Reported to the user, not changed.
 - **Backend heartbeat:** the deadline check assumes one backend instance.
-  Heartbeat alerts go to Redis directly; other messages go through Kafka.
+  Messages and heartbeat alerts go to Redis directly (Kafka was dropped in
+  backend #14).
 - **Code snitch.service runs is only as safe as the root fs.** The exec lock
   stops drop-ins from running other programs or preloading libraries from
   outside the hash database. But a library that snitch or systemd-executor
@@ -74,10 +75,6 @@ Known gaps:
 - **Truncate hook untested:** `path_truncate` hasn't been tested, because busybox has no `truncate`.
 - **armv7 not built:** it was only checked by recipe settings
   (`bitbake-getvar`). aarch64 is built and passes the Phase 3 VM test.
-- **Package upgrades flood the backend:** one message per file event
-  (dpkg's `.dpkg-new`, `.dpkg-tmp` links, renames), 1453 for one
-  unattended-upgrades run. The monitor awaits each send, so it lags behind
-  (minutes in the TCG VM). Needs aggregation (per process or package).
 - **Trusted programs after their update:** a systemd update replaces
   `systemd-executor` (new inode, not trusted): snitch.service can't start
   again until reboot, like after a snitch update.
@@ -450,6 +447,61 @@ Step 3 as built (meta-snitch; snitch `Keys` in `src/ebpf/mod.rs`):
 
 Not in Phase 6: IPE, signed boot on real hardware.
 
+## After Phase 6
+
+snitch 47e68b2 (code) and 742aee3 (book) on `ebpf-lsm`, pushed; meta-snitch
+`SRCREV` points to 742aee3.
+
+**Message batching** (snitch `src/dispatcher.rs`): package upgrades sent
+one message per file event (1453 for one unattended-upgrades run, five per
+file with dpkg), and the monitor awaited each send.
+- `SnitchDispatcher::dispatch` logs every message (`info!("{title}:
+  {body}")`, module `snitch::dispatcher` now; the log lines are unchanged
+  otherwise). Titles in `FILE_CHANGES` (BPF, inotify and `--scan` file
+  messages) go to a batcher task over an unbounded channel, so the monitor
+  never waits for the network. Everything else goes out at once.
+- Batches are per process, from the body: `by NAME (pid N` → "NAME (pid
+  N)"; "while snitch wasn't watching"; empty for inotify. A batch goes out
+  2 s after its process's last change or 30 s after its first
+  (`BATCH_QUIET`, `BATCH_MAX`). Up to 5 messages go out as they are;
+  more become one "Many files changed" summary (counts per title, top 5
+  directories, first 5 changes, the hint to `snitch --accept`).
+- The startup check holds its batch (`hold`/`release`, `Later::CheckDone`):
+  it finds changes over 40+ s with gaps, which made several summaries.
+- `SnitchDispatcher::close()` at exit sends what is held and waits up to
+  10 s for the backend queue (replaces a fixed 1 s sleep). The backend
+  actor reuses one `reqwest::Client`. The watch modes stop on SIGTERM or
+  SIGINT (`run()` in `bin.rs` races `terminated()`), close the dispatcher
+  and `process::exit(0)`: the runtime's shutdown would wait for the
+  startup check's blocking task. Without that, `systemctl stop` (or
+  needrestart right after an upgrade) dropped the held batch, and a write
+  followed by a quick stop never reached the backend. Tested: summary sent
+  between SIGTERM and "Stopped"; a write 0.5 s before `systemctl stop`
+  reached the backend; stop took 0.4 s.
+- `config.yaml` holds the token: meta-snitch installs it 0600, and
+  `--check` warns when a file with a token or sender passwords is
+  readable by others (`--demo-config >` makes it 0644).
+- `snitch --accept DIR` accepts every file below a directory (new ones
+  too, dm-verity and the database left out) and forgets the gone ones; a
+  missing path also forgets everything below it.
+- Tested on the Ubuntu VM (`ubuntu/run7.sh`, `phase7.sh`): a local
+  `.deb` with 300 files, upgraded with dpkg: 1500 events → one summary
+  after ~2 s; a shell's write to `/etc/issue` during the upgrade went out
+  on its own; 300 files removed while snitch was stopped → one summary
+  from the startup check; 3 messages at the backend in all. Default
+  qemux86-64 image: Phase 5 and Phase 3 checks all passed, 23 tamper
+  reports.
+
+**Documentation** (snitch `docs/`, mdBook 0.5): getting started for Yocto
+and for distributions, concepts (watching, messages, protection,
+dm-verity, heartbeats), reference (config.yaml, CLI and loader, meta-snitch
+variables, systemd units, message titles, backend settings and API),
+developer guide (architecture, building, testing, troubleshooting). Keep
+it current with code changes, like this file. Build: `mdbook build docs`
+(a release binary is in `/data/build/tools/mdbook-dl/` on this host).
+The book leaves out the backend's unauthenticated endpoints (see Known
+gaps): it's public.
+
 ## Hardening options (not in the layer)
 
 These are distro and board decisions; the layer doesn't force them.
@@ -496,10 +548,9 @@ These are distro and board decisions; the layer doesn't force them.
   Tests: `cargo test -p snitch-backend service::heartbeat`; the other
   backend tests need a live Redis.
 - **Local backend for VM tests:** `/data/build/snitch-scratch/start-backend.sh`
-  runs Redis (password in `backend-test.env`) and the backend on :8081,
-  without Kafka. Messages sent with `/messages` are lost, but heartbeat
-  alerts land in Redis. The VM reaches it at `http://10.0.2.2:8081`. Test
-  token: `POST /tokens?user_id=<uuid>`.
+  runs Redis (password in `backend-test.env`) and the backend on :8081.
+  Messages and heartbeat alerts land in Redis. The VM reaches it at
+  `http://10.0.2.2:8081`. Test token: `POST /tokens?user_id=<uuid>`.
 - **Commits:** single-line messages with no attribution trailers. Commit and push
   only when the user asks.
 
@@ -531,7 +582,9 @@ Test scripts:
   `ok (refused)`. It also checks monitoring, restart via the fd store, and
   lockdown/yama.
 - `scripts/snitch-service-vm-test.sh`: Phase 2 (the service)
-- `scripts/snitch-ebpf-vm-test.sh`: Phase 1 (`--watch-ebpf` with a test config)
+- `scripts/snitch-ebpf-vm-test.sh`: Phase 1 (`--watch-ebpf` with a test config).
+  Its "messages by title" counts log lines from `snitch::ebpf` and
+  `snitch::dispatcher`.
 - `scripts/spike-vm-test.sh`: Phase 0 (needs `kas/spike.yml`)
 
 `-snapshot` keeps guest changes across a guest `reboot` (same QEMU process),
