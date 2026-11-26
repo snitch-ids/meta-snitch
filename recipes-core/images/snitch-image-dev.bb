@@ -11,3 +11,10 @@ IMAGE_INSTALL += "\
     snitch \
     ${CORE_IMAGE_EXTRA_INSTALL} \
 "
+
+# overlayfs-etc on a read-only root (kas/verity-data.yml): the mount point
+# has to be in the image.
+ROOTFS_POSTPROCESS_COMMAND += "${@bb.utils.contains('IMAGE_FEATURES', 'overlayfs-etc', 'snitch_dev_mount_point', '', d)}"
+snitch_dev_mount_point() {
+	install -d ${IMAGE_ROOTFS}${OVERLAYFS_ETC_MOUNT_POINT}
+}

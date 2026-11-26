@@ -1,0 +1,20 @@
+# A data partition next to the dm-verity root (kas/verity.yml), for QEMU:
+# /etc becomes an overlay (overlayfs-etc) and /var/lib keeps its changes,
+# both on the second drive (/dev/vdb, an empty ext4 image).
+#   kas build kas/qemux86-64.yml:kas/verity.yml:kas/verity-data.yml
+# snitch's hash database is in /var/lib/snitch: it keeps what you accept
+# for the changed /etc files across reboots.
+header:
+  version: 14
+
+local_conf_header:
+  snitch-verity-data: |
+    IMAGE_FEATURES:append:pn-snitch-image-dev = " overlayfs-etc"
+    OVERLAYFS_ETC_MOUNT_POINT = "/data"
+    OVERLAYFS_ETC_DEVICE = "/dev/vdb"
+    OVERLAYFS_ETC_FSTYPE = "ext4"
+    # The root is read-only: /data comes with the image.
+    OVERLAYFS_ETC_CREATE_MOUNT_DIRS = "0"
+    # /var/lib: an overlay over the image's /var/lib, its changes on /data
+    # (instead of a tmpfs).
+    VOLATILE_BINDS = "/data/var/lib /var/lib\n/var/volatile/cache /var/cache\n/var/volatile/spool /var/spool\n/var/volatile/srv /srv\n"

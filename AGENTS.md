@@ -26,7 +26,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 3 | Load from the bundled initramfs, pin, self-protection (9 LSM programs + sysctl guard), daemon owns the maps via systemd's fd store, lockdown (integrity) + yama + module signing, `CONFIG_LSM` check | done, VM-tested on qemux86-64 and qemuarm64 (`scripts/snitch-protect-vm-test.sh`) |
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
-| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | steps 4 and 1 done (committed); step 2 (mounts, unknown code, dm-verity errors) done, tested on Ubuntu 24.04 and qemux86-64; next: step 3 |
+| 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | steps 4, 1 and 2 done (committed); step 3 (meta-snitch: dm-verity option, overlay keys in snitch) done, tested on qemux86-64 |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -280,7 +280,8 @@ same way. Order: step 4 first.
    paths after boot; exec and executable mappings of files outside verity
    devices and the hash DB (report only; default on with verity, opt-in
    standalone); dm-verity corruption from the kernel log.
-3. **meta-snitch: verity as an option.** meta-security (wrynose):
+3. **meta-snitch: verity as an option** (done, see "Step 3 as built"; the
+   database part differs from this plan). meta-security (wrynose):
    `IMAGE_CLASSES += "dm-verity-img"`, `security` in `DISTRO_FEATURES`,
    `initramfs-module-dmverity` (`80-dmverity`, mounts the root before
    `95-snitch`) and `cryptsetup` in snitch-initramfs, `dm-verity.env` (root
@@ -379,8 +380,74 @@ Step 2 as built (ABI 2; snitch `src/ebpf/mod.rs`, `src/verity.rs`):
     reboot. `pin_all` now fills the protection maps first and removes the
     pins (detaching everything) if attaching or pinning fails.
 
-Risks: `/etc` on overlayfs vs. inode-based watching (copy-up: new inode
-underneath), test first; noise from the exec report.
+Step 3 as built (meta-snitch; snitch `Keys` in `src/ebpf/mod.rs`):
+- `conf/distro/include/snitch-verity.inc` (after `snitch.inc`, plus
+  `DM_VERITY_IMAGE`): `IMAGE_CLASSES += "dm-verity-img snitch-verity"`,
+  `DM_VERITY_IMAGE_TYPE ?= "ext4"`, `read-only-rootfs` for that image,
+  `SKIP_META_SECURITY_SANITY_CHECK = "1"`. No `security` distro feature:
+  meta-security only uses it for `linux-yocto` kernel features, and
+  `snitch-kernel.bbclass` covers any kernel. `kas/verity.yml` adds
+  meta-security (wrynose, pinned commit) and sets it up for
+  `snitch-image-dev`.
+- Kernel: `SNITCH_VERITY` (from `IMAGE_CLASSES`) adds `dm-verity.scc` and
+  `overlayfs.scc` (kernel cache) or `snitch-verity.cfg`; the check class
+  requires `BLK_DEV_DM`, `DM_VERITY`, `OVERLAY_FS`. linux-yocto's
+  qemux86-64 config has no overlayfs: `volatile-binds` silently fell back
+  to copying `/var/lib` into a tmpfs, and `overlayfs-etc` can't work.
+- `snitch-initramfs`: `initramfs-module-dmverity` (`80-dmverity`, before
+  `90-rootfs` and `95-snitch`) and `cryptsetup` (12 MB cpio.gz). The root
+  hash: `snitch-verity.bbclass` copies meta-security's env file
+  (`STAGING_VERITY_DIR`) next to the image in `do_image_complete`
+  (`IMAGE_POSTPROCESS_COMMAND`, so the deploy dir and sstate keep image and
+  hash together); the initramfs's `do_rootfs` depends on the image's
+  `do_image_complete`, takes it from `DEPLOY_DIR_IMAGE`, and is `nostamp`.
+  Why: meta-security's way (`do_image` nostamp, env from
+  `STAGING_VERITY_DIR`) broke twice here: with `rm_work`, the rerun
+  `do_image` found the rootfs gone (a 404-byte initramfs); and bitbake
+  reran the image's `do_image_ext4` (new random salt, new hash in
+  `STAGING_VERITY_DIR`) without `do_image_complete`, so the deployed image
+  didn't match ("metadata block ... is corrupted", panic).
+- Hash database: no new format (the plan said a plain read-only baseline
+  plus a writable DB). `read-only-rootfs` makes `/var/lib` an overlay over
+  the image's `/var/lib` (`volatile-binds`): the database from the build
+  stays in the verified image, sled writes go to the upper layer (tmpfs by
+  default, every boot starts from the image). With verity the database
+  only matters for files that aren't on it anyway (`/etc` on an overlay,
+  bind mounts). `snitch-firstboot` runs at every boot then (its `rm` is
+  undone too), which fits: the database is the build's again.
+- Persistent `/etc` (`kas/verity-data.yml`, QEMU `/dev/vdb`):
+  `overlayfs-etc` on `/data` (`OVERLAYFS_ETC_CREATE_MOUNT_DIRS = "0"`,
+  `/data` made by `snitch-image-dev.bb`) and `VOLATILE_BINDS` with
+  `/data/var/lib` for `/var/lib`, so accepts persist. After an image update
+  the old database copy stays in the upper layer; fine with verity, because
+  the files on the image aren't compared and the `/etc` upper files are the
+  device's own.
+- **overlayfs and inode keys:** BPF keys an inode by `i_sb->s_dev` (what
+  mountinfo shows) and `i_ino`. With `xino=off` (OE's `overlayfs-etc`
+  preinit sets it), `stat` gives files a pseudo device per layer (lower
+  0:26, upper 0:25, the overlay 0:24), so the daemon's keys didn't match:
+  copy-up writes weren't reported live, and inode numbers from different
+  layers collided (a mount over `/etc/issue` was reported for an upper
+  directory with the same number). snitch: `Keys` uses the mount's device
+  when `st_dev` isn't in the mount table (also covers btrfs subvolumes),
+  and warns (log, `--check`) about overlays without unique numbers.
+  meta-snitch: `snitch-baseline.bbclass` sets `xino=on` in the preinit
+  (lower files get `fsid << 32 | ino`, uniform device, unchanged by
+  copy-up).
+- Tests: `scripts/snitch-verity-vm-test.sh`, driven by
+  `scratchpad/boot-test-verity.sh OUT [DATA_DISK]` (copies `.ext4.verity`
+  to `.ext4` for runqemu, computes `/etc/issue`'s block for the corruption
+  step, reboots once with a data disk). Read-only: root opened from the
+  bundled hash (same as the build's), 31 programs, 3297 files on
+  dm-verity, startup check clean, `--check` ok, unknown code and mounts
+  reported, a changed block under dm-verity: EIO, "dm-verity error ...
+  data block 9088", `--check` FAIL. With `/data`: changes in `/etc`
+  reported live and at the next start, accepted ones stay accepted across a
+  reboot, firstboot once; an extra `xino=off` overlay is warned about and
+  still reported with the right path. Regression: Ubuntu 24.04 VM
+  (`ubuntu/run6.sh`, `phase6.sh`: same, on ext4 with a tmpfs upper) and
+  the default qemux86-64 image (Phase 3 and 5 checks, all passed).
+
 Not in Phase 6: IPE, signed boot on real hardware.
 
 ## Hardening options (not in the layer)
@@ -391,12 +458,10 @@ These are distro and board decisions; the layer doesn't force them.
   (and with it the bundled initramfs) or its command line: `lsm=` without
   `bpf`, `systemd.setenv=LD_PRELOAD=...`. The heartbeat then reports a
   reboot, and maybe a mode change, but nothing stops it.
-- **dm-verity for the root file system** (meta-security `dm-verity-img.bbclass`
-  plus an initramfs module that opens the verity device before
-  `95-snitch`). `/usr` can't change at all, so library and binary
-  modifications, the exec lock's remaining gap, are gone. `/etc` then needs
-  an overlay (`overlayfs-etc`), and the hash database a writable `/var`.
-  snitch's hashing then matters for `/etc` and `/var`.
+- **dm-verity for the root file system:** `snitch-verity.inc` (Phase 6
+  step 3). `/usr` can't change at all, so library and binary
+  modifications, the exec lock's remaining gap, are gone. Only worth it
+  with signed boot: the root hash is in the kernel image.
 - **Static snitch binary** (musl): no ld.so, so no preload or library
   replacement at all. Needs a pure-Rust DNS resolver and static OpenSSL (or
   rustls) in snitch's dependencies.
@@ -572,7 +637,12 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
 - **Rust bumps:** when oe-core bumps Rust, regenerate `rust-library-crates.inc`;
   `cargo-bpf.bbclass` refuses to build on a mismatch.
 - **rm_work** deletes work dirs and keeps only `temp/` logs. To inspect output,
-  unpack the ipk from `tmp/deploy/ipk/`.
+  unpack the ipk from `tmp/deploy/ipk/`. It also breaks `nostamp` image
+  tasks after `do_rootfs` (they find the rootfs gone), and removes the
+  stamps of non-sstate tasks: a task that depends on one makes it run again.
+- **Don't edit a recipe while bitbake builds it:** the task's basehash
+  changes when the worker reparses ("metadata is not deterministic"). Build
+  again afterwards.
 - **Shared build dir:** all machines share `/data/build/snitch-kas/build`. Switching
   machines rewrites `local.conf` and triggers a re-parse.
 - **`kas/spike.yml`** sets `INITRAMFS_IMAGE = "snitch-spike-initramfs"` (hard
@@ -583,7 +653,10 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   new VM to another port without failing, and `ssh -p 2222` reaches the old
   VM. Stop every VM at the end of a script, and refuse to boot while
   `pgrep -f 'qemu-system-x86_6[4]'` finds one.
-- **busybox in the image** has no `truncate` or `paste`, and wants `head -n 5`, not `head -5`.
+- **busybox in the image** has no `truncate`, `paste`, `findmnt` or `dmsetup`,
+  its `dd` has no `conv=`, and it wants `head -n 5`, not `head -5`. A copy
+  of busybox only runs applets under the name `busybox`. Writes to a block
+  device stay in its page cache until `sync` (dm-verity reads underneath).
 - **busybox `umount`** prints "must be superuser to unmount" for any `EPERM`, including ours.
 - **Host-built binaries in the VM** need `ln -s lib /lib64`, because the image has
   no `/lib64`. Copy them with `scp -O -P 2222`, and install to `/usr/bin`, because

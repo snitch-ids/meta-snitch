@@ -12,7 +12,7 @@ when they stop. **Phase 5**: the hash baseline comes from the image build, and
 an exec lock keeps unit drop-ins from running anything but snitch in
 `snitch.service`. **Phase 6** (in progress): one include for any machine
 and kernel recipe, backend settings as variables, `snitch --check` on the
-device.
+device, and optionally a dm-verity root file system.
 Current state, decisions and gotchas: [AGENTS.md](AGENTS.md).
 
 Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
@@ -34,6 +34,8 @@ Target release: Yocto 6.0 "wrynose" (Linux 6.18, Rust 1.94.1).
    SNITCH_BACKEND_URL = "https://api.snitch.cool"
    ```
 4. Build your image. On the device, `snitch --check` shows what works.
+
+Optionally, dm-verity for the root file system: see [dm-verity](#dm-verity).
 
 If your BSP has an initramfs of its own, add `initramfs-module-snitch` to it
 instead. If the product needs `/dev/mem`, debugfs or unsigned modules, set
@@ -59,7 +61,9 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 | `conf/distro/include/snitch.inc` | Everything at once: kernel config for every kernel, the bundled initramfs, snitch and its build-time baseline in every core-image |
 | `classes/snitch-kernel.bbclass` | Kernel config for any kernel recipe: BPF, BTF, BPF LSM, lockdown forced to integrity, yama, module signing; adds `lockdown,yama,bpf` to the kernel's own `CONFIG_LSM` |
 | `classes/snitch-kernel-check.bbclass` | Fails the build if the final kernel `.config` lacks a required option or a `CONFIG_LSM` entry isn't built |
-| `classes/snitch-baseline.bbclass` | Hashes the image's watched files at build time (`snitch-native --init --root`) |
+| `classes/snitch-baseline.bbclass` | Hashes the image's watched files at build time (`snitch-native --init --root`); `overlayfs-etc` with `xino=on` |
+| `conf/distro/include/snitch-verity.inc` | Optional: dm-verity root file system (needs meta-security), read-only root |
+| `classes/snitch-verity.bbclass` | Deploys the image's dm-verity root hash next to it, for `snitch-initramfs` |
 | `recipes-devtools/bpf-linker/` | `bpf-linker-native`, linked against the same LLVM as `rust-native` |
 | `classes/cargo-bpf.bbclass` | Builds Rust BPF programs (`bpfel-unknown-none`, `-Z build-std=core`) inside cargo recipes |
 | `recipes-devtools/rust/rust-library-crates.inc` | Crates the Rust standard library workspace needs for `-Z build-std`; tied to the Rust version |
@@ -68,6 +72,7 @@ Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
 | `recipes-core/initrdscripts/initramfs-module-snitch_1.0.bb` | initramfs-framework module `95-snitch`: runs `snitch-ebpf-load` after the root fs is mounted, before `switch_root` |
 | `recipes-core/images/snitch-initramfs.bb` | The initramfs; bundled into the kernel by `kas/qemux86-64.yml` and `kas/qemuarm64.yml` |
 | `recipes-core/images/snitch-image-dev.bb` | Dev image: ssh (dropbear), passwordless root, bpftool, snitch |
+| `kas/verity.yml`, `kas/verity-data.yml` | dm-verity for the dev image; a data partition for `/etc` and `/var/lib` (QEMU) |
 
 ## snitch
 
@@ -133,6 +138,68 @@ prevented), write the block device directly, or, without signed boot, replace
 the kernel or its command line. dm-verity for the root file system and a
 signed kernel with a fixed command line close those.
 
+## dm-verity
+
+With dm-verity, the kernel checks every block of the root file system
+against a hash tree. The tree's root hash comes from the build. snitch
+notices this by itself (there's no setting for it):
+- it doesn't hash the files on the verified root
+- it sends the root hash with its heartbeats, and the backend alerts when
+  it changes
+- it reports programs and libraries that run from anywhere else
+  (`report_unknown_code`), mounts over watched files, and dm-verity errors
+
+To build it you need [meta-security](https://git.yoctoproject.org/meta-security)
+(wrynose). Add this to `local.conf`, after `snitch.inc`:
+
+```
+require conf/distro/include/snitch-verity.inc
+DM_VERITY_IMAGE = "my-image"
+```
+
+- The image's root file system with the hash tree appended:
+  `my-image-MACHINE.rootfs.ext4.verity`. It goes on the root partition
+  (`root=` on the kernel command line). Its root hash is next to it
+  (`.verity.env`).
+- snitch's initramfs gets meta-security's `80-dmverity`, `cryptsetup` and the
+  root hash. It opens the root with that hash and mounts it read-only.
+  After that, `95-snitch` loads the BPF programs. The initramfs is made
+  again in every build: each build of the image has another root hash.
+- The kernel gets device-mapper, dm-verity and overlayfs, in any kernel
+  recipe.
+- The image gets `read-only-rootfs`. `/var/lib` becomes an overlay over the
+  image's content, and so do the other state directories. snitch's hash
+  database from the build stays in place and writable. By default the
+  changes go to a tmpfs, so every boot starts from the image.
+
+If `/etc` keeps changes across reboots (`overlayfs-etc`), keep the changes
+under `/var/lib` too (`VOLATILE_BINDS`). Otherwise snitch forgets after a
+reboot what you accepted with `snitch --accept`. The files in `/etc` are
+then hashed and watched as usual, against the hashes from the build.
+`snitch-baseline.bbclass` makes `overlayfs-etc` mount `/etc` with
+`xino=on`; without it, files from the image and from the data partition can
+have the same inode number, and snitch can't tell them apart.
+`kas/verity-data.yml` does all this on a second drive, for QEMU:
+
+```sh
+kas build kas/qemux86-64.yml:kas/verity.yml:kas/verity-data.yml
+```
+
+The root hash is only as trustworthy as the kernel image that carries it
+(the initramfs is bundled into it). The same goes for the kernel command
+line: `lsm=` or `init=` there undo snitch's protection. So sign the kernel
+image, with its command line inside it. How depends on the boot method;
+this layer doesn't set it up:
+- **UEFI:** a unified kernel image (`inherit uki` in the image,
+  `UKI_CMDLINE`), signed with `UKI_SB_KEY`/`UKI_SB_CERT`, with secure boot
+  on. systemd-boot must be signed with the same key.
+- **U-Boot:** a signed FIT image (`linux-yocto-fitimage`,
+  `UBOOT_SIGN_ENABLE = "1"`, `UBOOT_SIGN_KEYDIR`, `UBOOT_SIGN_KEYNAME`).
+  U-Boot must have the public key in its device tree and require it, and
+  its own environment must not be able to change the boot command.
+- **Other boot loaders:** whatever lets them refuse an unsigned kernel and
+  command line.
+
 The recipe fetches the `ebpf-lsm` branch. To build a local checkout instead:
 
 ```sh
@@ -143,8 +210,9 @@ SNITCH_SRC=$HOME/src/snitch/snitch \
 In-VM checks: `scripts/snitch-hardening-vm-test.sh` (build-time baseline and
 exec lock), `scripts/snitch-heartbeat-vm-test.sh` (heartbeat and
 self-test; needs a backend), `scripts/snitch-protect-vm-test.sh` (boot
-loading and self-protection), `scripts/snitch-service-vm-test.sh` (the service) and
-`scripts/snitch-ebpf-vm-test.sh` (`--watch-ebpf` with a test config).
+loading and self-protection), `scripts/snitch-service-vm-test.sh` (the service),
+`scripts/snitch-ebpf-vm-test.sh` (`--watch-ebpf` with a test config) and
+`scripts/snitch-verity-vm-test.sh` (dm-verity root, `kas/verity.yml`).
 
 ## Rust updates
 

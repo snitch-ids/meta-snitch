@@ -1,0 +1,19 @@
+# snitch on a dm-verity root file system (snitch-verity.inc), e.g.:
+#   kas build kas/qemux86-64.yml:kas/verity.yml
+# Boot tmp/deploy/images/MACHINE/snitch-image-dev-MACHINE.rootfs.ext4.verity
+# as the root device, with the kernel that has the initramfs bundled.
+header:
+  version: 14
+
+repos:
+  meta-security:
+    url: https://git.yoctoproject.org/meta-security
+    branch: wrynose
+    commit: 2703974d5e2d61b221dffa302c2e059a522adbf3
+    layers:
+      .:
+
+local_conf_header:
+  snitch-verity: |
+    require conf/distro/include/snitch-verity.inc
+    DM_VERITY_IMAGE = "snitch-image-dev"

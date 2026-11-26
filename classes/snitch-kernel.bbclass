@@ -11,6 +11,9 @@
 #   kernel-yocto, this class merges them after do_configure.
 # - CONFIG_LSM: the kernel's own list, minus entries that aren't built,
 #   plus SNITCH_LSMS. A BSP's SELinux or AppArmor stays on.
+# - With dm-verity (snitch-verity.inc, i.e. dm-verity-img in IMAGE_CLASSES):
+#   device-mapper and dm-verity built in, for the verified root, and
+#   overlayfs for its writable parts.
 # - snitch-kernel-check fails the build if something is still missing.
 
 # Lockdown (integrity, forced at build time), yama and module signing. Turn
@@ -24,18 +27,26 @@ FILESEXTRAPATHS:prepend = "${SNITCH_LAYERDIR}/recipes-kernel/linux/files:"
 # linux-yocto: BTF needs pahole (and debug-btf.scc).
 KERNEL_DEBUG = "True"
 
+# The root file system is dm-verity (snitch-verity.inc).
+SNITCH_VERITY ?= "${@bb.utils.contains('IMAGE_CLASSES', 'dm-verity-img', '1', '0', d)}"
+
 python __anonymous() {
     lockdown = d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1'
+    verity = d.getVar('SNITCH_VERITY') == '1'
     if 'yocto-kernel-cache' in (d.getVar('SRC_URI') or ''):
         d.appendVar('KERNEL_FEATURES', ' features/bpf/bpf.scc')
         frags = ['snitch-lsm.cfg']
         if lockdown:
             d.appendVar('KERNEL_FEATURES', ' features/module-signing/signing.scc')
             frags.append('snitch-lockdown.cfg')
+        if verity:
+            d.appendVar('KERNEL_FEATURES', ' features/device-mapper/dm-verity.scc features/overlayfs/overlayfs.scc')
     else:
         frags = ['snitch-bpf.cfg', 'snitch-lsm.cfg']
         if lockdown:
             frags += ['snitch-signing.cfg', 'snitch-lockdown.cfg']
+        if verity:
+            frags.append('snitch-verity.cfg')
         d.appendVar('DEPENDS', ' pahole-native openssl-native')
         if not bb.data.inherits_class('kernel-yocto', d):
             d.setVar('SNITCH_KERNEL_MERGE', '1')
