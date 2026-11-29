@@ -24,12 +24,17 @@ ls -l $C | awk '{print "config.yaml:", $1}'
 ls -d /var/lib/snitch/db
 echo "pinned BPF objects: $(ls /sys/fs/bpf/snitch 2>/dev/null | wc -l)"
 journal | grep -vE 'DEBUG' | head -n 8
+for i in $(seq 1 600); do
+	journal | grep -q 'startup check:' && break
+	sleep 1
+done
+journal | grep 'startup check:'
 
 step "snitch --check"
 snitch --check
 echo "exit code $?"
 
-step "single changes"
+step "single changes: Hash mismatch, File removed, File created, Permissions changed, File renamed"
 MARK=$(date '+%Y-%m-%d %H:%M:%S')
 sleep 1
 echo "changed" >> /etc/issue
@@ -38,6 +43,22 @@ cp /usr/bin/env /usr/bin/dropped
 chmod 0600 /etc/hostname
 mv /etc/motd /etc/motd.old
 sleep 5
+journal --since "$MARK" | grep -vE 'DEBUG'
+
+step "same content written again, touch: no messages expected"
+MARK=$(date '+%Y-%m-%d %H:%M:%S')
+sleep 1
+cp /etc/passwd /tmp/passwd && cat /tmp/passwd > /etc/passwd
+touch /etc/group
+sleep 4
+echo "messages: $(journal --since "$MARK" | grep -cvE 'DEBUG')"
+journal --since "$MARK" | grep -vE 'DEBUG' | head -n 5
+
+step "sed -i: File created (its temporary file), File replaced, Hash mismatch"
+MARK=$(date '+%Y-%m-%d %H:%M:%S')
+sleep 1
+sed -i 's/^root:/root:/; $a # edited' /etc/profile
+sleep 4
 journal --since "$MARK" | grep -vE 'DEBUG'
 
 step "reads only: no messages expected"
@@ -62,8 +83,22 @@ step "snitch --scan against the build-time database"
 snitch --scan 2>&1 | grep -vE 'DEBUG' | tail -n 12
 
 step "snitch --accept, then --scan finds nothing"
-snitch --accept /etc/issue /etc/issue.net /usr/bin/dropped /etc/hostname /etc/motd /etc/motd.old /etc/many
+snitch --accept /etc/issue /etc/issue.net /usr/bin/dropped /etc/hostname /etc/motd /etc/motd.old /etc/many /etc/profile
 snitch --scan 2>&1 | grep -vE 'DEBUG' | tail -n 4
+
+step "changes while snitch is stopped: the startup check reports them"
+systemctl stop snitch.service
+echo "# while stopped" >> /etc/fstab
+rm /etc/shells
+MARK=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl start snitch.service
+for i in $(seq 1 600); do
+	journal --since "$MARK" | grep -q 'startup check:' && break
+	sleep 1
+done
+sleep 3
+journal --since "$MARK" | grep -E 'startup check|Hash mismatch|File removed|wasn.t watching'
+snitch --accept /etc/fstab /etc/shells
 
 if [ -n "${SNITCH_URL:-}" ] && [ -n "${SNITCH_TOKEN:-}" ]; then
 	step "backend: heartbeats in mode files"

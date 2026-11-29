@@ -4,6 +4,10 @@
 # KERNEL_CLASSES. To use it on one kernel only, inherit it there
 # (a bbappend with "inherit snitch-kernel").
 #
+# - Only where snitch uses BPF (SNITCH_KERNEL_BPF, from SNITCH_EBPF_ARCHES):
+#   BPF, BTF and the BPF LSM. Elsewhere (armv7, for example) snitch watches
+#   with inotify, and the kernel gets nothing from this class except
+#   dm-verity, and lockdown if SNITCH_KERNEL_LOCKDOWN is set to "1".
 # - Kernels that fetch the yocto-kernel-cache (linux-yocto) get its
 #   bpf, debug-btf and module-signing features, plus snitch-lsm.cfg.
 # - Other kernels get complete fragments (snitch-bpf.cfg, snitch-lsm.cfg,
@@ -16,39 +20,48 @@
 #   overlayfs for its writable parts.
 # - snitch-kernel-check fails the build if something is still missing.
 
-# Lockdown (integrity, forced at build time), yama and module signing. Turn
-# off if the product needs /dev/mem, debugfs or unsigned modules; snitch's
-# protection is then weaker (root can load a module that disarms it).
-SNITCH_KERNEL_LOCKDOWN ?= "1"
-SNITCH_LSMS ?= "${@'lockdown yama bpf' if d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1' else 'bpf'}"
+# BPF, BTF and the BPF LSM, for snitch's BPF programs.
+SNITCH_KERNEL_BPF ?= "${@'1' if d.getVar('TARGET_ARCH') in d.getVar('SNITCH_EBPF_ARCHES').split() else '0'}"
+
+# Lockdown (integrity, forced at build time), yama and module signing: they
+# protect snitch's BPF programs, so the default follows SNITCH_KERNEL_BPF.
+# Turn off if the product needs /dev/mem, debugfs or unsigned modules;
+# snitch's protection is then weaker (root can load a module that disarms
+# it).
+SNITCH_KERNEL_LOCKDOWN ?= "${SNITCH_KERNEL_BPF}"
+SNITCH_LSMS ?= "${@' '.join((['lockdown', 'yama'] if d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1' else []) + (['bpf'] if d.getVar('SNITCH_KERNEL_BPF') == '1' else []))}"
 
 FILESEXTRAPATHS:prepend = "${SNITCH_LAYERDIR}/recipes-kernel/linux/files:"
-
-# linux-yocto: BTF needs pahole (and debug-btf.scc).
-KERNEL_DEBUG = "True"
 
 # The root file system is dm-verity (snitch-verity.inc).
 SNITCH_VERITY ?= "${@bb.utils.contains('IMAGE_CLASSES', 'dm-verity-img', '1', '0', d)}"
 
 python __anonymous() {
+    bpf = d.getVar('SNITCH_KERNEL_BPF') == '1'
     lockdown = d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1'
     verity = d.getVar('SNITCH_VERITY') == '1'
+    frags = []
     if 'yocto-kernel-cache' in (d.getVar('SRC_URI') or ''):
-        d.appendVar('KERNEL_FEATURES', ' features/bpf/bpf.scc')
-        frags = ['snitch-lsm.cfg']
+        if bpf:
+            # BTF needs pahole (and debug-btf.scc).
+            d.setVar('KERNEL_DEBUG', 'True')
+            d.appendVar('KERNEL_FEATURES', ' features/bpf/bpf.scc')
+            frags.append('snitch-lsm.cfg')
         if lockdown:
             d.appendVar('KERNEL_FEATURES', ' features/module-signing/signing.scc')
             frags.append('snitch-lockdown.cfg')
         if verity:
             d.appendVar('KERNEL_FEATURES', ' features/device-mapper/dm-verity.scc features/overlayfs/overlayfs.scc')
     else:
-        frags = ['snitch-bpf.cfg', 'snitch-lsm.cfg']
+        if bpf:
+            frags += ['snitch-bpf.cfg', 'snitch-lsm.cfg']
+            d.appendVar('DEPENDS', ' pahole-native')
         if lockdown:
             frags += ['snitch-signing.cfg', 'snitch-lockdown.cfg']
+            d.appendVar('DEPENDS', ' openssl-native')
         if verity:
             frags.append('snitch-verity.cfg')
-        d.appendVar('DEPENDS', ' pahole-native openssl-native')
-        if not bb.data.inherits_class('kernel-yocto', d):
+        if frags and not bb.data.inherits_class('kernel-yocto', d):
             d.setVar('SNITCH_KERNEL_MERGE', '1')
     d.setVar('SNITCH_KERNEL_FRAGMENTS', ' '.join(frags))
     d.appendVar('SRC_URI', ''.join(' file://%s' % f for f in frags))
@@ -70,6 +83,9 @@ python snitch_kernel_lsm() {
     import os
     import re
 
+    # Nothing to add: the kernel's list stays as it is.
+    if not d.getVar('SNITCH_LSMS').split():
+        return
     path = os.path.join(d.getVar('B'), '.config')
     with open(path) as f:
         config = f.read()

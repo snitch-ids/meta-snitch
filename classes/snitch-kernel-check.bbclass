@@ -4,16 +4,11 @@
 # aren't met is dropped with at most a warning. This class makes that a
 # build error instead of a runtime surprise.
 
+# Set by snitch-kernel.bbclass (from SNITCH_EBPF_ARCHES).
+SNITCH_KERNEL_BPF ??= "1"
+
 SNITCH_KERNEL_REQUIRED ?= "\
-    CONFIG_BPF_SYSCALL \
-    CONFIG_BPF_JIT \
-    CONFIG_BPF_EVENTS \
-    CONFIG_CGROUP_BPF \
-    CONFIG_DEBUG_INFO_BTF \
-    CONFIG_SECURITY \
-    CONFIG_SECURITY_PATH \
-    CONFIG_BPF_LSM \
-    CONFIG_KPROBES \
+    ${@'CONFIG_BPF_SYSCALL CONFIG_BPF_JIT CONFIG_BPF_EVENTS CONFIG_CGROUP_BPF CONFIG_DEBUG_INFO_BTF CONFIG_SECURITY CONFIG_SECURITY_PATH CONFIG_BPF_LSM CONFIG_KPROBES' if d.getVar('SNITCH_KERNEL_BPF') == '1' else ''} \
     ${@'CONFIG_SECURITY_LOCKDOWN_LSM CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY CONFIG_SECURITY_YAMA' if d.getVar('SNITCH_KERNEL_LOCKDOWN') == '1' else ''} \
     ${@'CONFIG_BLK_DEV_DM CONFIG_DM_VERITY CONFIG_OVERLAY_FS' if d.getVar('SNITCH_VERITY') == '1' else ''} \
 "
@@ -55,11 +50,13 @@ python do_snitch_kernel_check() {
 
     lsm = re.search(r'^CONFIG_LSM="([^"]*)"', config, re.M)
     lsms = lsm.group(1).split(',') if lsm else []
-    for name in d.getVar('SNITCH_LSMS').split():
+    required = d.getVar('SNITCH_LSMS').split()
+    for name in required:
         if name not in lsms:
             missing.append('CONFIG_LSM (must contain "%s")' % name)
     options = dict(e.split(':') for e in d.getVar('SNITCH_LSM_OPTIONS').split())
-    for name in lsms:
+    # The kernel's own list is only checked where snitch changed it.
+    for name in (lsms if required else []):
         if name == 'capability':
             continue
         if name not in options:

@@ -57,14 +57,15 @@ kas build kas/qemux86-64.yml
 ```
 
 Machines: `kas/qemux86-64.yml`, `kas/qemuarm64.yml`, `kas/qemuarm.yml`
-(armv7: no BPF trampolines in the kernel, so no BPF LSM; monitor-only).
+(armv7: no BPF trampolines in the kernel, so no BPF LSM: snitch watches with
+inotify, without self-protection, and the kernel stays as it is).
 
 ## What the layer adds
 
 | Path | Purpose |
 |---|---|
 | `conf/distro/include/snitch.inc` | Everything at once: kernel config for every kernel, the bundled initramfs, snitch and its build-time baseline in every core-image |
-| `classes/snitch-kernel.bbclass` | Kernel config for any kernel recipe: BPF, BTF, BPF LSM, lockdown forced to integrity, yama, module signing; adds `lockdown,yama,bpf` to the kernel's own `CONFIG_LSM` |
+| `classes/snitch-kernel.bbclass` | Kernel config for any kernel recipe, where snitch uses BPF (`SNITCH_EBPF_ARCHES`): BPF, BTF, BPF LSM, lockdown forced to integrity, yama, module signing; adds `lockdown,yama,bpf` to the kernel's own `CONFIG_LSM`. Elsewhere only dm-verity (with `snitch-verity.inc`). |
 | `classes/snitch-kernel-check.bbclass` | Fails the build if the final kernel `.config` lacks a required option or a `CONFIG_LSM` entry isn't built |
 | `classes/snitch-baseline.bbclass` | Hashes the image's watched files at build time (`snitch-native --init --root`); `overlayfs-etc` with `xino=on` |
 | `conf/distro/include/snitch-verity.inc` | Optional: dm-verity root file system (needs meta-security), read-only root |

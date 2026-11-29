@@ -27,7 +27,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
 | 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | done: steps 4, 1, 2 and 3 (committed); then message batching and the mdBook documentation (`snitch/docs/`), see "After Phase 6" |
-| 7 | Merge, deploy, release (see "Phase 7") | in progress: PRs snitch #34, backend #17 and #18 open with CI; armv7 built and tested; meta-snitch's repository and the release are next |
+| 7 | Merge, deploy, release (see "Phase 7") | in progress: PRs snitch #34, backend #17 and #18 open with CI; armv7 built and tested, inotify mode with startup check; meta-snitch on GitHub; recipe SRCREV after the merge, then the release |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -44,12 +44,9 @@ Known gaps:
   unnoticed. The token is in `/etc/snitch/config.yaml`, so root on the device
   can register new sessions. That's reported ("snitch restarted"), but it
   can't be prevented.
-- **Backend endpoints without authentication (pre-existing):** `/tokens`
-  (create, list, delete), `/hostnames`, `GET /messages/{user_id}/{host}`
-  and `POST /user` take the user id from the request. Fixed in backend PR
-  #18 (not merged yet): they need `Authorization: Bearer
-  <SNITCH_FRONTEND_KEY>`, which only the frontend server (SvelteKit + Clerk,
-  `frontend/` in the backend repo, `BACKEND_API_KEY`) has.
+- **Backend user endpoints:** see backend PR #18 (the backend repository is
+  private). This file and the book are public: backend security details
+  stay out of them.
 - **Backend heartbeat:** the deadline check assumes one backend instance.
   Messages and heartbeat alerts go to Redis directly (Kafka was dropped in
   backend #14).
@@ -76,8 +73,10 @@ Known gaps:
   copies; unmounting there releases nothing.
 - **Truncate hook untested:** `path_truncate` hasn't been tested, because busybox has no `truncate`.
 - **armv7 (inotify only):** built and tested in QEMU (Phase 7). inotify
-  mode reports raw changes without the process, doesn't compare hashes and
-  has no startup check; `snitch --scan` compares with the database.
+  mode has the startup check and compares hashes like the BPF mode, but
+  doesn't know the process and has no self-protection. No hard-link, mount
+  or unknown-code reports; permissions and owners only for files that
+  existed at the start.
 - **Trusted programs after their update:** a systemd update replaces
   `systemd-executor` (new inode, not trusted): snitch.service can't start
   again until reboot, like after a snitch update.
@@ -502,8 +501,8 @@ variables, systemd units, message titles, backend settings and API),
 developer guide (architecture, building, testing, troubleshooting). Keep
 it current with code changes, like this file. Build: `mdbook build docs`
 (a release binary is in `/data/build/tools/mdbook-dl/` on this host).
-The book leaves out the backend's unauthenticated endpoints (see Known
-gaps): it's public.
+The book, like this file, is public: backend security details stay in the
+private backend repository.
 
 ## Phase 7: merge, deploy, release (started 2026-11-29)
 
@@ -512,15 +511,9 @@ Order: backend first (snitch with a token sends heartbeats to
 the repository), then a release.
 
 1. **Backend user endpoints** (PR #18, branch `frontend-key`, on top of
-   `heartbeat`): the frontend (`frontend/` in the backend repo, SvelteKit +
-   Clerk) calls the backend from its server with the user id only.
-   `FromFrontend` (`backend/src/api/frontend.rs`) now requires
-   `Authorization: Bearer <SNITCH_FRONTEND_KEY>` (>= 32 characters,
-   compared as SHA-256 digests) on `POST /user`, `/tokens`, `/hostnames`,
-   `GET /messages/{user_id}/{hostname}`. Without a usable key they refuse
-   everything; `/messages` (POST) and `/heartbeat` are unchanged. The
-   frontend sends `BACKEND_API_KEY` (`$env/dynamic/private`) via
-   `frontend/src/lib/server/backend.ts`. Frontend check: copy to
+   `heartbeat`): the backend and the frontend server share a key
+   (`SNITCH_FRONTEND_KEY`, `BACKEND_API_KEY`); details in the PR.
+   Frontend check: copy to
    `/data/build/snitch-scratch/frontend-check`, `npm ci` with
    `npm_config_cache=/data/build/npm-cache`, `npm run check` (5 errors that
    were there before: `deleteToken`, `enhance`, the table component).
@@ -541,9 +534,11 @@ the repository), then a release.
      Access events are dropped now (`hashing::is_change`).
    - The book points at `main` now (edit links, clone command, recipe
      branch), so meta-snitch's recipe must follow (step 4).
-4. **meta-snitch's home**: pending (the user prepares the repository).
-   Then `branch=main` and the merge commit as `SRCREV`, and the URL in the
-   book's kas example.
+4. **meta-snitch's home**: github.com/snitch-ids/meta-snitch (public, the
+   user pushed `main` on 2026-11-29). Still to do once snitch #34 is merged:
+   `branch=main` and the merge commit as `SRCREV`, and the URL in the
+   book's kas example. History before 2026-11-29 has an AGENTS.md that
+   described the backend endpoints (since removed; deploy backend #18).
 5. **Release**: `cargo publish` fails (path dependencies without a
    version); `cargo deb` packages only the binary; release builds lack
    `ebpf`.
@@ -563,6 +558,27 @@ With the fix (9bcc8ea, binary from the externalsrc ipk copied in): reads
 send nothing (215 messages before), 50 new files make one summary of 101
 changes (270 before), the change held at `systemctl stop` reached the
 backend.
+
+inotify mode with the startup check and hash comparison (snitch c3eebf3,
+c513fc1; `src/inotify.rs`, the startup check shared in `src/baseline.rs`).
+It uses the BPF mode's titles: "Hash mismatch" for written database files
+(on close-write, or 5 s after a write without close), "File
+created/removed/renamed/replaced" (renames paired by inotify cookie, 1 s),
+"Permissions/Owner changed" (compared with what was seen at the start, so
+`touch` is quiet), "File events lost" on queue overflow. Writes to files
+outside the database aren't reported, like in BPF mode. `--check` in a
+build without `ebpf` no longer checks BTF or the BPF LSM.
+`snitch-kernel.bbclass` now adds BPF, BTF and the BPF LSM only with
+`SNITCH_KERNEL_BPF` (default from `SNITCH_EBPF_ARCHES`), and lockdown
+defaults to `SNITCH_KERNEL_BPF`: the armv7 kernel is linux-yocto's own
+(no BPF LSM, BTF, lockdown or securityfs). `bitbake -e` showed the
+x86-64 kernel variables unchanged. Rebuilt qemuarm (pinned to one core
+halfway, without a determinism error) and ran the extended
+`scripts/snitch-inotify-vm-test.sh` with c3eebf3: startup check 3327 files
+in 9.4 s, every message as expected, a stop then start reports the changed
+and the removed file "while snitch wasn't watching". `sed -i`'s temporary
+file got a "Permissions changed" (0600 then 0644): fixed in c513fc1 (tested
+on the host, not in the VM).
 
 ## Hardening options (not in the layer)
 
@@ -612,10 +628,8 @@ These are distro and board decisions; the layer doesn't force them.
 - **Local backend for VM tests:** `/data/build/snitch-scratch/start-backend.sh`
   runs Redis (password in `backend-test.env`) and the backend on :8081.
   Messages and heartbeat alerts land in Redis. The VM reaches it at
-  `http://10.0.2.2:8081`. Test token: `POST /tokens?user_id=<uuid>` with
-  `Authorization: Bearer <SNITCH_FRONTEND_KEY>` (from `backend-test.env`,
-  since `frontend-key`). `POST /user` panics locally: plain redis-server
-  has no RedisJSON (`JSON.SET`); tokens work without a user.
+  `http://10.0.2.2:8081`. How to make a test token:
+  `/data/build/snitch-scratch/local-backend.md` (on this host only).
 - **Commits:** single-line messages with no attribution trailers. Commit and push
   only when the user asks.
 
@@ -682,8 +696,8 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   newest one's initramfs) and the hash database is outdated; run
   `snitch --init` with snitch stopped.
 - **The test backend's Redis has no persistence**: after restarting it,
-  create a token again (`POST /tokens?user_id=...` with the frontend key,
-  see "Local backend"), store it in `test-token` without printing it, and
+  create a token again (see "Local backend"), store it in `test-token`
+  without printing it, and
   set it in the VM's config.
 
 - **Ubuntu cloud images boot without an initramfs first**
