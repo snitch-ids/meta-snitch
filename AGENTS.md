@@ -659,6 +659,10 @@ Test scripts:
 - `scripts/snitch-ebpf-vm-test.sh`: Phase 1 (`--watch-ebpf` with a test config).
   Its "messages by title" counts log lines from `snitch::ebpf` and
   `snitch::dispatcher`.
+- `scripts/snitch-inotify-vm-test.sh`: machines without BPF (armv7,
+  `kas/qemuarm.yml`): inotify changes, reads not reported, one summary for
+  many files, `--scan`/`--accept`; with `SNITCH_URL`/`SNITCH_TOKEN` also
+  heartbeats (mode `files`) and the flush on stop.
 - `scripts/spike-vm-test.sh`: Phase 0 (needs `kas/spike.yml`)
 
 `-snapshot` keeps guest changes across a guest `reboot` (same QEMU process),
