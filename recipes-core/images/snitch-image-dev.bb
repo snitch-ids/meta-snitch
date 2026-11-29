@@ -1,4 +1,4 @@
-SUMMARY = "Development image for snitch eBPF work (root login without password, ssh, bpftool)"
+SUMMARY = "Development image for snitch eBPF work (root login without password, ssh, bpftool where snitch uses BPF)"
 LICENSE = "MIT"
 
 inherit core-image snitch-baseline
@@ -7,7 +7,7 @@ IMAGE_FEATURES += "ssh-server-dropbear empty-root-password allow-empty-password 
 
 IMAGE_INSTALL += "\
     packagegroup-core-boot \
-    bpftool \
+    ${@'bpftool' if d.getVar('TARGET_ARCH') in d.getVar('SNITCH_EBPF_ARCHES').split() else ''} \
     snitch \
     ${CORE_IMAGE_EXTRA_INSTALL} \
 "

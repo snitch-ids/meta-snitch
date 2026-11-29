@@ -11,8 +11,8 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 
 | Repo | Branch | Remote | What |
 |---|---|---|---|
-| `snitch` | `ebpf-lsm` | github.com/snitch-ids/snitch (pushed) | snitch itself; `--watch-ebpf`, BPF programs in `snitch-ebpf/`, boot loader `snitch-ebpf-load` in `snitch-ebpf-loader/` |
-| `snitch-backend` | `heartbeat` | github.com/snitch-ids/snitch-backend (pushed, no PR yet) | backend (snitch.cool); `POST /heartbeat` |
+| `snitch` | `ebpf-lsm` | github.com/snitch-ids/snitch (pushed, PR #34 to `main`) | snitch itself; `--watch-ebpf`, BPF programs in `snitch-ebpf/`, boot loader `snitch-ebpf-load` in `snitch-ebpf-loader/` |
+| `snitch-backend` | `heartbeat`, `frontend-key` | github.com/snitch-ids/snitch-backend (pushed; PR #17 `heartbeat` to `main`, PR #18 `frontend-key` on top of it) | backend (snitch.cool); `POST /heartbeat`; the frontend server's key |
 | `meta-snitch` | `main` | none | this Yocto layer |
 | `ebpf-spike` | `main` | none | Phase 0 throwaway: `file_open` LSM + `ftrace_enabled` sysctl guard + raw `bpf()` cgroup link pinning |
 
@@ -27,6 +27,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
 | 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | done: steps 4, 1, 2 and 3 (committed); then message batching and the mdBook documentation (`snitch/docs/`), see "After Phase 6" |
+| 7 | Merge, deploy, release (see "Phase 7") | in progress: PRs snitch #34, backend #17 and #18 open with CI; armv7 built and tested; meta-snitch's repository and the release are next |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -44,10 +45,11 @@ Known gaps:
   can register new sessions. That's reported ("snitch restarted"), but it
   can't be prevented.
 - **Backend endpoints without authentication (pre-existing):** `/tokens`
-  (create, list, delete), `/hostnames` and `GET /messages/{user_id}/{host}`
-  take the user id from the URL and check neither a session nor a token.
-  Whether that's exploitable depends on how production exposes the
-  backend. Reported to the user, not changed.
+  (create, list, delete), `/hostnames`, `GET /messages/{user_id}/{host}`
+  and `POST /user` take the user id from the request. Fixed in backend PR
+  #18 (not merged yet): they need `Authorization: Bearer
+  <SNITCH_FRONTEND_KEY>`, which only the frontend server (SvelteKit + Clerk,
+  `frontend/` in the backend repo, `BACKEND_API_KEY`) has.
 - **Backend heartbeat:** the deadline check assumes one backend instance.
   Messages and heartbeat alerts go to Redis directly (Kafka was dropped in
   backend #14).
@@ -73,8 +75,9 @@ Known gaps:
 - **Mount rules only cover the initial mount namespace.** Other namespaces hold
   copies; unmounting there releases nothing.
 - **Truncate hook untested:** `path_truncate` hasn't been tested, because busybox has no `truncate`.
-- **armv7 not built:** it was only checked by recipe settings
-  (`bitbake-getvar`). aarch64 is built and passes the Phase 3 VM test.
+- **armv7 (inotify only):** built and tested in QEMU (Phase 7). inotify
+  mode reports raw changes without the process, doesn't compare hashes and
+  has no startup check; `snitch --scan` compares with the database.
 - **Trusted programs after their update:** a systemd update replaces
   `systemd-executor` (new inode, not trusted): snitch.service can't start
   again until reboot, like after a snitch update.
@@ -502,6 +505,65 @@ it current with code changes, like this file. Build: `mdbook build docs`
 The book leaves out the backend's unauthenticated endpoints (see Known
 gaps): it's public.
 
+## Phase 7: merge, deploy, release (started 2026-11-29)
+
+Order: backend first (snitch with a token sends heartbeats to
+`api.snitch.cool`), then snitch, then meta-snitch's home (the user sets up
+the repository), then a release.
+
+1. **Backend user endpoints** (PR #18, branch `frontend-key`, on top of
+   `heartbeat`): the frontend (`frontend/` in the backend repo, SvelteKit +
+   Clerk) calls the backend from its server with the user id only.
+   `FromFrontend` (`backend/src/api/frontend.rs`) now requires
+   `Authorization: Bearer <SNITCH_FRONTEND_KEY>` (>= 32 characters,
+   compared as SHA-256 digests) on `POST /user`, `/tokens`, `/hostnames`,
+   `GET /messages/{user_id}/{hostname}`. Without a usable key they refuse
+   everything; `/messages` (POST) and `/heartbeat` are unchanged. The
+   frontend sends `BACKEND_API_KEY` (`$env/dynamic/private`) via
+   `frontend/src/lib/server/backend.ts`. Frontend check: copy to
+   `/data/build/snitch-scratch/frontend-check`, `npm ci` with
+   `npm_config_cache=/data/build/npm-cache`, `npm run check` (5 errors that
+   were there before: `deleteToken`, `enhance`, the table component).
+2. **Backend PR #17** (`heartbeat` to `main`, includes #14 and #16).
+   Deploying it is the user's step.
+3. **snitch PR #34** (`ebpf-lsm` to `main`). CI (`rust.yml`) now also builds
+   and tests on Windows and macOS and has an `ebpf` job;
+   `docs.yml` builds the book and deploys it to GitHub Pages from `main`
+   (needs Settings > Pages > Source: GitHub Actions).
+   - bpf-linker 0.13 (Nov 2026) needs a system LLVM (`llvm-config`);
+     `cargo install bpf-linker` fails without one. CI and the docs pin the
+     pair from this host: `nightly-2026-03-13` (LLVM 22) and bpf-linker
+     0.10.2 (loads the LLVM of the rustc running it).
+     `SNITCH_BPF_TOOLCHAIN` (build.rs) picks the toolchain, default
+     `nightly`.
+   - inotify mode reported every open and read ("accessed": notify 8
+     watches `IN_OPEN`), so every program start sent a message per library.
+     Access events are dropped now (`hashing::is_change`).
+   - The book points at `main` now (edit links, clone command, recipe
+     branch), so meta-snitch's recipe must follow (step 4).
+4. **meta-snitch's home**: pending (the user prepares the repository).
+   Then `branch=main` and the merge commit as `SRCREV`, and the URL in the
+   book's kas example.
+5. **Release**: `cargo publish` fails (path dependencies without a
+   version); `cargo deb` packages only the binary; release builds lack
+   `ebpf`.
+
+armv7 (`kas/qemuarm.yml`): `snitch-image-dev` required `bpftool`, which
+doesn't build for 32-bit ARM; it's only added on `SNITCH_EBPF_ARCHES` now.
+Built (about 1 h with sstate from the 64-bit builds) and tested in QEMU TCG
+(`scripts/snitch-inotify-vm-test.sh`; boot see "VM testing"). With snitch 742aee3:
+first boot, build-time database (3327 files), `config.yaml` 0600,
+`--check` (exit 0, mode inotify), `--scan`, `--accept` with a directory,
+heartbeats in mode `files` ("Heartbeats started", "snitch restarted"), and
+the flush on SIGTERM all work. The "accessed" flood showed: 449 of 457
+events in the first test were opens. The armv7 kernel still gets BPF LSM
+and BTF from `snitch-kernel.bbclass` (`--check` says "BPF LSM active"),
+though 32-bit ARM has no BPF trampolines to attach LSM programs.
+With the fix (9bcc8ea, binary from the externalsrc ipk copied in): reads
+send nothing (215 messages before), 50 new files make one summary of 101
+changes (270 before), the change held at `systemctl stop` reached the
+backend.
+
 ## Hardening options (not in the layer)
 
 These are distro and board decisions; the layer doesn't force them.
@@ -550,7 +612,10 @@ These are distro and board decisions; the layer doesn't force them.
 - **Local backend for VM tests:** `/data/build/snitch-scratch/start-backend.sh`
   runs Redis (password in `backend-test.env`) and the backend on :8081.
   Messages and heartbeat alerts land in Redis. The VM reaches it at
-  `http://10.0.2.2:8081`. Test token: `POST /tokens?user_id=<uuid>`.
+  `http://10.0.2.2:8081`. Test token: `POST /tokens?user_id=<uuid>` with
+  `Authorization: Bearer <SNITCH_FRONTEND_KEY>` (from `backend-test.env`,
+  since `frontend-key`). `POST /user` panics locally: plain redis-server
+  has no RedisJSON (`JSON.SET`); tokens work without a user.
 - **Commits:** single-line messages with no attribution trailers. Commit and push
   only when the user asks.
 
@@ -568,6 +633,15 @@ ssh -p 2222 root@127.0.0.1 sh -s < scripts/snitch-protect-vm-test.sh
 For aarch64, use `kas/qemuarm64.yml`, `images/qemuarm64` and
 `Image-initramfs-qemuarm64.bin`. Under TCG, boot plus first-boot hashing takes
 a few minutes.
+
+armv7 (`kas/qemuarm.yml`) has no initramfs: boot `zImage-qemuarm.bin`. runqemu
+only takes a rootfs whose file name contains `.rootfs.` or `-image-`:
+```sh
+D=/data/build/snitch-kas/build/tmp/deploy/images/qemuarm
+zstd -d $D/snitch-image-dev-qemuarm.rootfs.ext4.zst -o /data/build/snitch-scratch/vm-arm/snitch-image-dev-qemuarm.rootfs.ext4
+kas shell kas/qemuarm.yml -c "runqemu $D/snitch-image-dev-qemuarm.rootfs.qemuboot.conf $D/zImage-qemuarm.bin \
+  /data/build/snitch-scratch/vm-arm/snitch-image-dev-qemuarm.rootfs.ext4 nographic slirp snapshot qemuparams='-m 512'"
+```
 
 Test scripts:
 - `scripts/snitch-hardening-vm-test.sh`: Phase 5 (baseline from the build,
@@ -604,9 +678,9 @@ protection active works: systemd-shutdown reports "All filesystems unmounted".
   newest one's initramfs) and the hash database is outdated; run
   `snitch --init` with snitch stopped.
 - **The test backend's Redis has no persistence**: after restarting it,
-  create a user and token again (`POST /user`, `POST /tokens?user_id=...`),
-  store the token in `test-token` without printing it, and set it in the
-  VM's config.
+  create a token again (`POST /tokens?user_id=...` with the frontend key,
+  see "Local backend"), store it in `test-token` without printing it, and
+  set it in the VM's config.
 
 - **Ubuntu cloud images boot without an initramfs first**
   (`/etc/default/grub.d/40-force-partuuid.cfg`, `GRUB_FORCE_PARTUUID`), so an
