@@ -27,7 +27,7 @@ Plan and background: [snitch-backend#13](https://github.com/snitch-ids/snitch-ba
 | 4 | Heartbeat (dead-man switch, signed sessions) to the backend; self-test (canary + protected pin) | done, VM-tested on qemux86-64 against a local backend (`scripts/snitch-heartbeat-vm-test.sh`) |
 | 5 | Build-time hash baseline (`snitch-baseline.bbclass`) + startup check; exec lock for `snitch.service`; config digest in heartbeats; `OOMScoreAdjust=-1000`; mount rules protect only `/` of the root fs | done, VM-tested on qemux86-64 (`scripts/snitch-hardening-vm-test.sh`, protected and unprotected boot); not yet on qemuarm64 |
 | 6 | snitch standalone or on top of dm-verity, on Yocto and other distributions (see "Phase 6 plan") | done: steps 4, 1, 2 and 3 (committed); then message batching and the mdBook documentation (`snitch/docs/`), see "After Phase 6" |
-| 7 | Merge, deploy, release (see "Phase 7") | in progress: PRs snitch #34, backend #17 and #18 open with CI; armv7 built and tested, inotify mode with startup check; meta-snitch on GitHub; recipe SRCREV after the merge, then the release |
+| 7 | Merge, deploy, release (see "Phase 7") | in progress: snitch #34 and backend #17 merged; #18 landed on `heartbeat`, so backend #19 brings it to `main`; what's left (deploy, Pages, recipe SRCREV, release) is snitch-ids/snitch#35 |
 
 Known gaps:
 - **Boot window:** from `switch_root` until `snitch.service` claims the maps,
@@ -579,6 +579,17 @@ in 9.4 s, every message as expected, a stop then start reports the changed
 and the removed file "while snitch wasn't watching". `sed -i`'s temporary
 file got a "Permissions changed" (0600 then 0644): fixed in c513fc1 (tested
 on the host, not in the VM).
+
+Merged on 2026-11-30: snitch #34 (d6b0d43), backend #17. Backend #18 was
+merged into `heartbeat` after #17, so it isn't on backend `main`: #19 is
+the same commit on `main`. The remaining steps are in snitch-ids/snitch#35.
+
+All three repositories run gitleaks (`.github/workflows/gitleaks.yml`,
+"Secrets") on PRs and `main`, over the whole history. It uses the gitleaks
+binary (pinned version and SHA-256): gitleaks-action needs a license key
+for organizations. Findings in old commits are listed in `.gitleaksignore`
+(fingerprints). Locally: `/data/build/tools/gitleaks-8.30.1/gitleaks git
+--redact .`
 
 ## Hardening options (not in the layer)
 
